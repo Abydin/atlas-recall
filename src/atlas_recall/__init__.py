@@ -14,4 +14,4 @@ __all__ = [
     "score_docs",
 ]
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
