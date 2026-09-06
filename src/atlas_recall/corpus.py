@@ -118,5 +118,17 @@ def load_corpus(notes_dir: str) -> List[Dict]:
     return docs
 
 
+# Single source of truth for what counts as a wikilink target. knowledge.py
+# imports this same pattern for its graph-edge derivation so the retrieval
+# side (this module, expands [[links]] into extra query pointers) and the
+# graph side (knowledge.py, turns them into typed edges) can never silently
+# disagree about which [[...]] spans are links again -- see
+# tests/test_knowledge.py::test_wikilink_regex_parity for the regression
+# guard. Deliberately permissive (anything but a literal `]`), because a
+# note's frontmatter `name` -- and therefore a valid link target -- may
+# itself contain spaces or slashes.
+WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
+
+
 def wikilinks(body: str):
-    return set(re.findall(r"\[\[([^\]]+)\]\]", body))
+    return set(WIKILINK_RE.findall(body))

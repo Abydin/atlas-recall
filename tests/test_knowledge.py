@@ -138,3 +138,47 @@ def test_index_rejects_duplicate_frontmatter_ids(tmp_path):
 
     with pytest.raises(ValueError, match="duplicate note id"):
         knowledge.run_index_pass(conn, notes, full=True)
+
+
+def test_wikilink_regex_parity_with_retrieval_side():
+    """corpus.py's retrieval-side wikilink expansion and knowledge.py's
+    graph-edge deriver must agree on what a wikilink target looks like --
+    a hand-written link with a space or a slash must resolve (or fail to
+    resolve) identically on both sides. Regression guard for the shipped
+    0.2.1 bug where corpus.py used `[^\\]]+` and knowledge.py used
+    `[A-Za-z0-9_.\\-]+`, so `[[my note]]` and `[[folder/note]]` expanded
+    for retrieval but were silently invisible to trace/map/verify."""
+    from atlas_recall import corpus, knowledge
+    from atlas_recall.corpus import wikilinks
+    from atlas_recall.knowledge import extract_wikilinks
+
+    # Structural guard, not just behavioral: this must be the SAME compiled
+    # pattern object, not merely one that happens to match the same three
+    # cases below -- a redefinition that passed the three cases by luck
+    # would still be a regression.
+    assert knowledge.WIKILINK_RE is corpus.WIKILINK_RE
+
+    cases = ["[[my note]]", "[[folder/note]]", "[[plain-note]]"]
+    for case in cases:
+        body = f"See {case} for details."
+        retrieval_hit = bool(wikilinks(body))
+        graph_hit = bool(extract_wikilinks(body))
+        assert retrieval_hit == graph_hit, f"{case!r} diverged: retrieval={retrieval_hit} graph={graph_hit}"
+        # both sides must actually resolve these three cases, not just agree
+        assert retrieval_hit is True
+
+
+def test_derive_edges_reads_supersedes_and_derived_from():
+    """The two typed-edge keys apply.py's frontmatter passthrough must
+    preserve on write -- knowledge.py's edge deriver reads these exact
+    key names."""
+    from atlas_recall import knowledge as k
+
+    d = {
+        "id": "new-note",
+        "body": "no wikilinks here",
+        "meta": {"supersedes": "old-note", "derived_from": "source-note"},
+    }
+    edges = k.derive_edges_for_doc(d, ids={"new-note", "old-note", "source-note"})
+    assert ("new-note", "old-note", "supersedes") in edges
+    assert ("new-note", "source-note", "derived-from") in edges

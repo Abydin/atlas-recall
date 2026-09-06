@@ -214,3 +214,44 @@ def test_apply_describe_prints_resolved_destination(cfg, tmp_path, capsys):
     assert str(tmp_path / "notes" / "new-note.md") in out
     assert str(tmp_path / "notes" / "rule-descale-weekly.md") in out
     assert "/tmp/ignored.md" not in out
+
+
+def test_apply_add_passes_through_whitelisted_keys(cfg, tmp_path):
+    """A hand-authored ADD op naming `supersedes`/`derived_from` must not
+    have them silently dropped on write -- knowledge.py's edge deriver
+    reads those exact frontmatter keys."""
+    ops = [{
+        "op": "ADD", "name": "new-note", "type": "reference",
+        "description": "d", "body": "body text", "matched_memory": None, "distance": None,
+        "supersedes": "old-note", "derived_from": "source-note",
+    }]
+    apply_ops(ops, cfg, auto_confirm=lambda op: True)
+    text = (tmp_path / "notes" / "new-note.md").read_text(encoding="utf-8")
+    assert "supersedes: old-note" in text
+    assert "derived_from: source-note" in text
+
+
+def test_apply_update_passes_through_whitelisted_keys(cfg, tmp_path):
+    ops = [{
+        "op": "UPDATE", "name": "rule-descale-weekly", "type": "feedback",
+        "description": "d", "body": "rewritten body",
+        "matched_memory": {"name": "rule-descale-weekly", "path": "/tmp/ignored.md"},
+        "distance": None, "supersedes": "old-note",
+    }]
+    apply_ops(ops, cfg, auto_confirm=lambda op: True)
+    text = (tmp_path / "notes" / "rule-descale-weekly.md").read_text(encoding="utf-8")
+    assert "supersedes: old-note" in text
+
+
+def test_apply_drops_unknown_frontmatter_keys(cfg, tmp_path):
+    """Only whitelisted keys pass through -- an unrecognized key from a
+    hand-authored ops file must never land in the written frontmatter."""
+    ops = [{
+        "op": "ADD", "name": "new-note", "type": "reference",
+        "description": "d", "body": "body text", "matched_memory": None, "distance": None,
+        "not_a_real_key": "should not appear",
+    }]
+    apply_ops(ops, cfg, auto_confirm=lambda op: True)
+    text = (tmp_path / "notes" / "new-note.md").read_text(encoding="utf-8")
+    assert "not_a_real_key" not in text
+    assert "should not appear" not in text

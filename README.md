@@ -83,6 +83,64 @@ your own corpus and judge the fused result on your own notes; a number
 measured on someone else's corpus is a reason to expect a good default, not
 a guarantee.
 
+## Measuring retrieval quality on your own notes
+
+The 16.1-vs-2.9 number above is a claim, not something this package gives
+you a way to check, until now. `recall eval` runs a labeled query set
+against your own configured corpus and reports precision@k and hit@k for
+two arms: dense-only (raw top-k by distance, no cutoff, no fusion -- the
+naive baseline the 16.1/2.9 numbers above measured), and this package's
+actual default (BM25, fused with dense via RRF when it's configured). With
+no arguments it runs against a small built-in synthetic fixture corpus
+(not your notes) so the command produces real output immediately after
+install:
+
+```
+$ recall eval
+recall eval -- corpus: built-in fixture corpus  (k=3, n=22 labeled queries)
+
+query                                                      expected                                 dense@k  hybrid@k
+----------------------------------------------------------------------------------------------------------------------
+espresso grind size fine or coarse                         reference-espresso-grind-size            miss     HIT
+...
+favorite jazz trumpet solo recordings                       (none)                                  HIT      HIT
+
+dense-only  (raw top-k by distance, no cutoff, no fusion)  precision@3=13.64%  hit@3=13.64%
+hybrid RRF  (this package's default)  precision@3=73.48%  hit@3=100.00%
+
+dense-only arm returned nothing for every query -- dense retrieval isn't
+configured/reachable for this corpus (needs `recall index --dense`, the
+`[dense]` extra, and a running Ollama). The hybrid numbers above are this
+package's real BM25-only behavior on this corpus.
+```
+
+That 13.64% for dense-only is NOT "dense retrieval is bad" -- it's three
+negative controls correctly scoring as correct rejections (an empty
+result is the right answer when nothing should match) with dense disabled
+in this demo run, not a real dense-only measurement. Enable
+`recall index --dense` on your own corpus to get a real dense-only number
+to compare against.
+
+Point it at your own corpus with `--labels your-labels.json` (a JSON array
+of `{"query": ..., "expected": "<note-name>-or-null"}` pairs, `null` for a
+negative control your corpus shouldn't match anything for):
+
+```
+$ recall eval --labels my-labels.json
+```
+
+**What this does and doesn't prove, stated plainly:**
+
+- You CAN measure, on your own notes: your own BM25-only hit rate and
+  precision, the delta from turning `recall index --dense` on, whether
+  `min_score` is admitting junk at your corpus's size, and whether
+  `dense_dist_max` needs recalibrating for your embedding model.
+- You CANNOT reproduce the 16.1-vs-2.9 headline above from this harness.
+  That number came from a separate offline cutoff sweep across two
+  embedding models (nomic-embed-text, then bge-m3), not from anything
+  `recall eval` runs. Don't read a good `recall eval` result as
+  confirming that specific number; read it as evidence about YOUR corpus.
+
 ## The design decision that makes this a product, not a demo
 
 **The dense path is optional.** Most retrieval-over-markdown projects need a
@@ -272,6 +330,29 @@ machine, corpus, or rules. Two fields worth knowing about:
   See `examples/keyword_rules.json` for the shape; copy it, don't inherit
   it, the rules in there aren't yours.
 
+## Scoping memory per user or session
+
+This package indexes one flat directory of notes -- there's no `user_id`
+or `session_id` concept inside a single corpus. The existing mechanism
+already gets you most of what that buys: point a separate `notes_dir` at
+a separate config (`ATLAS_RECALL_CONFIG=/path/to/user-a.json recall ...`)
+and you get a fully isolated corpus, index, and dense collection per
+user/session for free -- `config.py`'s storage is already keyed per
+`(config path, notes_dir)` pair, so two scopes never collide on disk. Use
+one config per user/session rather than one shared notes_dir with an
+internal tag.
+
+We looked at tagging memories within one shared corpus instead (closer to
+mem0/Letta's `user_id` field) and are deliberately not shipping it: doing
+it *properly* means touching the graph schema (`knowledge.py` derives a
+note's graph id from its filename/frontmatter `name`, globally, with no
+namespace -- two scopes reusing a name would collide as a duplicate id),
+the dedup path in `distill.py`, and every read/write surface (CLI, hook,
+MCP server). That's a real design change to a "one directory, one index"
+package, not an evening's addition, and a shallow version (filtering by a
+path prefix in Python without touching the graph or dedup) would be
+inconsistent enough to be worse than the honest answer above.
+
 ## What's in the box
 
 | Path | What it is |
@@ -284,6 +365,7 @@ machine, corpus, or rules. Two fields worth knowing about:
 | `server.py` / `_mcp_entry.py` | The MCP server (`atlas-recall-mcp`) and its optional-extra import guard. |
 | `install.py` | `recall install`/`uninstall`: merge, backup, atomic write into a client's config. |
 | `distill.py` / `apply.py` | Propose-only curation and its human-gated apply step. |
+| `eval.py` / `eval_fixture.py` | `recall eval`: precision/hit measurement harness plus its synthetic fixture corpus. |
 | `warmer.py` | Optional macOS fix for cloud-synced notes going "dataless". |
 | `cli.py` | The `recall` console script. |
 

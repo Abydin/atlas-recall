@@ -32,7 +32,11 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-WIKILINK_RE = re.compile(r"\[\[([A-Za-z0-9_.\-]+)\]\]")
+from .corpus import WIKILINK_RE  # shared with retrieval.py's wikilink
+# expansion; see corpus.py's WIKILINK_RE docstring. Do NOT redefine a
+# second pattern here -- that's exactly the divergence bug this import
+# closes (see test_knowledge.py::test_wikilink_regex_parity).
+
 HEADING_RE = re.compile(r"^#\s+(.+)$", re.MULTILINE)
 FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
 INLINE_CODE_RE = re.compile(r"`[^`\n]+`")

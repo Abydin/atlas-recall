@@ -23,6 +23,26 @@ from .config import Config
 from .corpus import load_corpus
 from .distill import clean_slug
 
+# Extra frontmatter keys an op is allowed to carry through to the written
+# note, beyond the always-written name/description/priority. Whitelisted,
+# not blanket passthrough: `distill-apply` may run against a hand-authored
+# ops file that never went through distill.py's own field validation, so an
+# unrecognized key must be dropped rather than trusted onto disk verbatim.
+# `supersedes`/`derived_from` are the two keys knowledge.py's edge deriver
+# reads (see knowledge.py's derive_edges_for_doc) -- without this, a
+# hand-authored op naming either was silently discarded on write and never
+# became a graph edge.
+PASSTHROUGH_FRONTMATTER_KEYS = ("supersedes", "derived_from")
+
+
+def _passthrough_frontmatter_lines(op: Dict) -> str:
+    lines = []
+    for key in PASSTHROUGH_FRONTMATTER_KEYS:
+        value = op.get(key)
+        if isinstance(value, str) and value.strip() and "\n" not in value:
+            lines.append(f"{key}: {value.strip()}\n")
+    return "".join(lines)
+
 
 def _resolve_within_notes_dir(cfg: Config, path: str) -> str:
     """Refuse `path` unless it resolves (real, symlink-following) inside
@@ -69,7 +89,7 @@ def _resolve_update_target(cfg: Config, op: Dict) -> Tuple[Dict, str]:
 def _write_add(dest: str, op: Dict) -> str:
     content = (
         f"---\nname: {op['name']}\ndescription: {op['description']}\n"
-        f"priority: normal\n---\n\n{op['body']}\n"
+        f"priority: normal\n{_passthrough_frontmatter_lines(op)}---\n\n{op['body']}\n"
     )
     # Exclusive creation closes the check-then-write race with the preflight
     # check in _dest_in_notes_dir.
@@ -84,7 +104,7 @@ def _write_update(dest: str, target: Dict, op: Dict) -> str:
     priority = target.get("priority", "normal")
     content = (
         f"---\nname: {op['name']}\ndescription: {op['description']}\n"
-        f"priority: {priority}\n---\n\n{op['body']}\n"
+        f"priority: {priority}\n{_passthrough_frontmatter_lines(op)}---\n\n{op['body']}\n"
     )
     with open(dest, "w", encoding="utf-8") as fh:
         fh.write(content)
@@ -102,6 +122,10 @@ def _describe(op: Dict, dest: str) -> str:
     if op["op"] != "UPDATE" and op.get("matched_memory"):
         lines.append(f"  advisory near-duplicate: {op['matched_memory']['name']!r} "
                       f"({op['matched_memory']['path']})")
+    for key in PASSTHROUGH_FRONTMATTER_KEYS:
+        value = op.get(key)
+        if isinstance(value, str) and value.strip() and "\n" not in value:
+            lines.append(f"  {key}: {value.strip()}")
     body_preview = op["body"].strip().splitlines()[0][:100] if op["body"].strip() else ""
     lines.append(f"  body: {body_preview}{'...' if len(op['body'].strip()) > 100 else ''}")
     return "\n".join(lines)

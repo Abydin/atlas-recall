@@ -385,6 +385,46 @@ def cmd_warm(args) -> int:
     return warm()
 
 
+def cmd_eval(args) -> int:
+    """Fourth verb on the retrieval subsystem (query/hook/index/eval): a
+    measurement harness over retrieval.py's own scoring, not a new
+    subsystem. With no --labels, runs the built-in synthetic fixture
+    corpus so the command works immediately after install, and never
+    touches the user's configured notes_dir. With --labels, runs against
+    the user's own configured corpus and their own labeled query set --
+    see README "Measuring retrieval quality on your own notes"."""
+    from . import eval as eval_mod
+
+    if args.labels:
+        cfg = load_config()
+        if not cfg.notes_dir:
+            print("No notes_dir configured -- run `recall init <dir>` first.", file=sys.stderr)
+            return 1
+        with open(args.labels, encoding="utf-8") as fh:
+            raw_labels = json.load(fh)
+        labels = [(item["query"], item.get("expected")) for item in raw_labels]
+        result = eval_mod.run_eval(cfg, labels, k=args.k)
+        print(eval_mod.format_report(result, k=args.k, source=cfg.notes_dir))
+        return 0
+
+    import tempfile
+
+    from .eval_fixture import LABELS, NOTES
+
+    print(
+        "No --labels given -- running the built-in synthetic fixture corpus "
+        "(not your notes). Pass --labels your-labels.json to eval your own "
+        "configured corpus instead.\n",
+        file=sys.stderr,
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        notes_dir = eval_mod.materialize_fixture(tmp, NOTES)
+        cfg = Config(notes_dir=notes_dir, dense_enabled=False)
+        result = eval_mod.run_eval(cfg, LABELS, k=args.k)
+        print(eval_mod.format_report(result, k=args.k, source="built-in fixture corpus"))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="recall",
@@ -463,6 +503,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("warm", help="(macOS) force-materialize an evicted iCloud notes directory")
     sp.set_defaults(func=cmd_warm)
+
+    sp = sub.add_parser(
+        "eval",
+        help="measure BM25/hybrid retrieval quality (built-in fixture, or --labels your own set)",
+    )
+    sp.add_argument(
+        "--labels",
+        help="JSON file of [{\"query\": ..., \"expected\": name_or_null}, ...] pairs, "
+             "evaluated against your configured notes_dir; omit to run the built-in "
+             "synthetic fixture instead",
+    )
+    sp.add_argument("-k", type=int, default=3)
+    sp.set_defaults(func=cmd_eval)
 
     return p
 
