@@ -7,13 +7,26 @@ agent lock-in -- the engine is a plain `recall` CLI, so it works with any
 agent or workflow that can run a shell command.
 
 Retrieval and search are two interfaces on one engine, not two separate
-tools bolted together. The same corpus, the same config, the same index:
+tools bolted together. The same corpus and the same config back both:
 `recall query` answers "what's relevant" automatically (wire it into
 anything that can invoke a command per turn), and `recall find` / `recall
 map` / `recall trace` answer the same question interactively for a human,
-plus a wikilink graph over your notes -- as of this writing (2026), mem0,
-Letta, and Zep don't ship that combination; check their current docs, this
-is the kind of claim that goes stale.
+plus a wikilink graph over your notes.
+
+The closest neighbour is **basic-memory**, which also stores knowledge as
+plain markdown with wikilinks, also builds a traversable graph, also ships
+an MCP server, and also ships editor hooks. If you want a full local-first
+knowledge management system, look at it first.
+
+Two differences, both checkable rather than asserted. **Weight:** this
+package's default path is one runtime dependency (`rank-bm25`); basic-memory
+0.23.2 declares 43 ungated runtime dependencies, among them fastapi,
+sqlalchemy, fastembed and sqlite-vec. That is from its own PyPI metadata,
+so re-check it rather than trusting this line. **Trigger frequency:** the
+automatic path here fires on `UserPromptSubmit`, so retrieval is injected
+on every turn; basic-memory's hook briefs once at `SessionStart`, and
+mid-session recall goes back through a model-invoked MCP tool. Read as
+"different cadence", not "one of these lacks hooks" -- both ship them.
 
 Two ways to wire it into an agent, both driven by `recall install` (no
 copy-pasting JSON by hand): an **MCP server** (`atlas-recall-mcp`) that
@@ -141,12 +154,12 @@ $ recall eval --labels my-labels.json
   `recall eval` runs. Don't read a good `recall eval` result as
   confirming that specific number; read it as evidence about YOUR corpus.
 
-## The design decision that makes this a product, not a demo
+## The dense path is optional
 
-**The dense path is optional.** Most retrieval-over-markdown projects need a
-Python venv with `chromadb`, plus a running Ollama with an embedding model
-pulled, before the first query works. Most people bounce off that step and
-the repo dies unused.
+Retrieval-over-markdown usually starts with a Python venv holding
+`chromadb`, plus a running Ollama with an embedding model pulled. That is a
+virtualenv, a background service, and a model download standing between
+install and the first answer.
 
 - Default: **BM25 lexical search, plus recency decay, plus a priority
   weight. Pure Python, zero external services, works immediately after
@@ -290,11 +303,11 @@ config file it writes.
 
 ## Propose-only curation
 
-As of this writing (2026), I'm not aware of another tool that ships memory
-curation where an agent proposes edits and a human approves every single
-one, with nothing auto-written -- that's a claim about what I've seen, not
-an exhaustive survey, so verify against current alternatives before
-repeating it. `recall distill`
+Curation here is proposal-only: an agent proposes edits, a human approves
+every single one, and nothing is auto-written. That is a deliberate split
+from the usual design -- basic-memory, for instance, describes itself as
+bidirectional sync between users and AI assistants, so the agent writes
+notes as a matter of course. `recall distill`
 reads candidate notes (name, description, body, optionally which existing
 note to update) as JSON on stdin and returns a list of proposed ADD/UPDATE
 operations - an advisory near-duplicate warning on ADDs, an explicit,
