@@ -64,6 +64,32 @@ private notes over a network endpoint is a deployment decision for
 whoever runs this, not something this package does on its own, so it
 isn't shipped here.
 
+## How it fits together
+
+```mermaid
+flowchart LR
+  notes["Markdown notes<br/>(frontmatter + wikilinks)"] --> idx["Index"]
+  idx --> bm25["BM25 keyword rank"]
+  idx -. optional .-> dense["Dense (semantic) rank"]
+  idx --> fts["SQLite FTS5 + wikilink graph"]
+  bm25 --> rrf["Reciprocal Rank Fusion"]
+  dense -.-> rrf
+  rrf --> gate["Recency decay, then admission floor"]
+  gate --> rank["Priority re-rank of admitted notes"]
+  hook["Claude Code hook<br/>(every prompt)"] --> rank
+  mcp["MCP server<br/>(stdio tools)"] --> rank
+  cli["recall CLI"] --> rank
+  rank --> out["Relevant notes injected as context"]
+  fts --> find["recall find / map / trace"]
+  mcp --> find
+  cli --> find
+```
+
+Retrieval (top) and search (bottom) share one corpus and one config. If the
+dense path is missing or fails, fusion falls back to BM25 only instead of
+raising. Priority can re-order notes that already cleared the floor but can
+never push a weak match over it.
+
 ## The problem
 
 AI coding agents forget everything between sessions unless you paste context
