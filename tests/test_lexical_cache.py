@@ -10,6 +10,7 @@ from atlas_recall.retrieval import top_pointers
 def test_incremental_cache_reads_only_changed_and_selected(tmp_path, monkeypatch):
     from atlas_recall import corpus
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     notes = tmp_path / "notes"
     notes.mkdir()
     for n in range(50):
@@ -43,6 +44,7 @@ def test_incremental_cache_reads_only_changed_and_selected(tmp_path, monkeypatch
 
 def test_hydration_refuses_changed_cached_revision(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     notes = tmp_path / "notes"
     notes.mkdir()
     target = notes / "target.md"
@@ -56,6 +58,7 @@ def test_hydration_refuses_changed_cached_revision(tmp_path, monkeypatch):
 
 def test_cache_ignores_symlink_replacement(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     notes = tmp_path / "notes"
     notes.mkdir()
     target = notes / "target.md"

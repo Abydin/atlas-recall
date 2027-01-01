@@ -154,6 +154,7 @@ def test_mcp_structured_results_are_bounded_and_no_raw_tokens(tmp_path, monkeypa
             "---\npriority: high\n---\n" + "needle café " * 5000, encoding="utf-8")
     cfg = Config(notes_dir=str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setattr(server, "load_config", lambda: cfg)
     payload = server.recall_query("needle café", top_k=10000)
     assert payload["pointers"]

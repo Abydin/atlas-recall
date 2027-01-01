@@ -69,7 +69,8 @@ cases rather than private datasets. Use a throwaway HOME and
 
 Verify package contents separately from the git checkout: a source test
 does not prove the installed wheel contains the same files. The CI
-workflow is configured for Python 3.9 through 3.13 on Linux, and the
+workflow is configured for Python 3.9 through 3.13 on Linux (3.9 uses
+Ubuntu 24.04 because 26.04 lacks that upstream build), and the
 3.9 (base minimum), 3.10 (MCP minimum), and 3.13 boundaries on macOS and
 Windows. Every matrix job runs the tests and builds a wheel, then installs
 that wheel in a separate temporary virtual environment and exercises its
@@ -95,34 +96,6 @@ It does not alter agent configuration, use real notes or call a model.
 Local success on one OS does not establish portability: verify the actual
 macOS/Windows CI jobs before claiming the matrix passes. Do not bump the
 release version or publish automatically as part of a source fix.
-
-## Release checks
-
-The CI workflow exercises the base package on Python 3.9 through 3.13
-on Linux, and the 3.9 (base minimum), 3.10 (MCP minimum), and 3.13
-boundaries on macOS and Windows. Every matrix job runs the tests and
-builds a wheel, then installs that wheel in a separate temporary virtual
-environment and exercises its actual console scripts. Python 3.10+
-also starts a real MCP stdio session and checks retrieval, FTS search,
-node lookup and graph traversal; Python 3.9 verifies the optional MCP
-entry point reports its clear unsupported-environment diagnostic.
-The optional dense stack is not exercised by this portability matrix.
-
-To run the installation smoke locally (from a clean checkout):
-
-```sh
-python -m pip install build
-python -m build --wheel
-python scripts/smoke_wheel.py dist
-```
-
-If the target platform has a local cache of the dependency wheels,
-pass `--wheelhouse /path/to/wheels` to the last command for an offline
-installation. The smoke script creates a synthetic notes corpus, fake
-home and separate config under an automatically cleaned temporary directory.
-It does not alter agent configuration, use real notes, or call a model.
-Local success on one OS does not establish portability: verify the actual
-macOS/Windows CI jobs before claiming the matrix passes.
 
 ## Reporting a bug
 

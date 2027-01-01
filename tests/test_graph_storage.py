@@ -30,6 +30,7 @@ def test_new_graph_is_private_even_after_lexical_sibling_created(tmp_path, monke
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     notes = _sample(tmp_path)
     cfg = config.Config(notes_dir=str(notes))
     db = cli._db_path(cfg, migrate=False)
@@ -61,6 +62,7 @@ def test_insecure_graph_rebuild_refuses_without_chmod_or_sqlite_open(tmp_path, m
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     notes = _sample(tmp_path)
     cfg = config.Config(notes_dir=str(notes))
     db = cli._db_path(cfg, migrate=False)
@@ -146,6 +148,7 @@ def test_insecure_legacy_left_alone_without_read_or_lock(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     notes = _sample(tmp_path)
     cfg = config.Config(notes_dir=str(notes))
     new_path = cli._db_path(cfg, migrate=False)
@@ -169,6 +172,7 @@ def test_legacy_active_sidecar_prevents_migration(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     notes = _sample(tmp_path)
     cfg = config.Config(notes_dir=str(notes))
     new_path = cli._db_path(cfg, migrate=False)

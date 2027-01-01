@@ -66,8 +66,8 @@ def _verify_stat(st) -> Fingerprint:
     return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
 
 
-def note_fingerprint(path: Path, root: Path) -> Fingerprint:
-    """Metadata only, never trigger file hydration. Raise for unsafe paths."""
+def _path_note_stat(path: Path, root: Path):
+    """Validate path containment and return the path-side metadata."""
     path, root = Path(path), Path(root)
     parts = _valid_parts(path, root)
     cursor = root
@@ -76,10 +76,35 @@ def note_fingerprint(path: Path, root: Path) -> Fingerprint:
         st = cursor.lstat()
         if not stat.S_ISDIR(st.st_mode) or _dataless(st):
             raise ValueError("unsafe directory")
-    result = _verify_stat(path.lstat())
+    result = path.lstat()
+    _verify_stat(result)
     if path.resolve(strict=True) != path:
         raise ValueError("symlinked note")
     return result
+
+
+def note_fingerprint(path: Path, root: Path) -> Fingerprint:
+    """Metadata only, never trigger file hydration. Raise for unsafe paths."""
+    return _verify_stat(_path_note_stat(path, root))
+
+
+def _same_opened_note(by_path, by_fd, *, windows: bool) -> bool:
+    """Compare path and descriptor identities using compatible timestamps.
+
+    CPython on Windows can expose creation time in lstat().st_ctime_ns
+    but change time in fstat().st_ctime_ns (cpython#157671, including
+    3.13.17). Where both views expose birth time, compare that common
+    field instead; on older interpreters require exact ctime as before.
+    Identity, mtime, size and singly-linked regular-file checks still
+    agree across the two APIs. The caller separately requires unchanged
+    *full* fingerprints within each API before and after the read.
+    """
+    path_fp, fd_fp = _verify_stat(by_path), _verify_stat(by_fd)
+    path_birth = getattr(by_path, "st_birthtime_ns", None)
+    fd_birth = getattr(by_fd, "st_birthtime_ns", None)
+    if windows and path_birth is not None and fd_birth is not None:
+        return (path_fp[:3], path_birth, path_fp[4]) == (fd_fp[:3], fd_birth, fd_fp[4])
+    return path_fp == fd_fp
 
 
 def iter_note_paths(notes_dir: str) -> Iterator[Path]:
@@ -136,20 +161,26 @@ def _open_note(path: Path, root: Path) -> int:
 
 def read_note_text(path: Path, root: Path) -> Tuple[str, Fingerprint, str]:
     """Return decoded note, stable identity and SHA-256 of actual bytes."""
-    before = note_fingerprint(path, root)
+    path_stat = _path_note_stat(path, root)
+    before = _verify_stat(path_stat)
     fd = _open_note(path, root)
     try:
-        if _verify_stat(os.fstat(fd)) != before:
+        descriptor_stat = os.fstat(fd)
+        descriptor_before = _verify_stat(descriptor_stat)
+        if not _same_opened_note(path_stat, descriptor_stat, windows=os.name == "nt"):
             raise ValueError("note changed while opening")
         with os.fdopen(fd, "rb", closefd=False) as fh:
             data = fh.read(MAX_NOTE_BYTES + 1)
-        if len(data) > MAX_NOTE_BYTES or _verify_stat(os.fstat(fd)) != before:
+        if len(data) > MAX_NOTE_BYTES or _verify_stat(os.fstat(fd)) != descriptor_before:
             raise ValueError("note changed while reading or exceeded limit")
     finally:
         os.close(fd)
     if note_fingerprint(path, root) != before:
         raise ValueError("note changed while reading")
-    return data.decode("utf-8"), before, hashlib.sha256(data).hexdigest()
+    # Restore the universal-newline behavior of the original text reader.
+    # The digest still covers the exact bytes, including CRLF.
+    text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    return text, before, hashlib.sha256(data).hexdigest()
 
 
 def _unquote(value: str) -> str:
