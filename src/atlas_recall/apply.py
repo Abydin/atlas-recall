@@ -72,11 +72,19 @@ def _resolve_update_target(cfg: Config, op: Dict):
         raise ValueError("UPDATE requires a matched memory")
     docs = load_corpus(cfg.notes_dir)
     key, name = target.get("key"), target.get("name")
-    # A modern proposal pins an explicit structured key and, when supplied,
-    # its display name. Legacy name-only proposals use the same ambiguity
-    # checks as distill rather than silently choosing the display namespace.
-    note = match_update_target(key if key is not None else name, docs,
-                               key_only=key is not None)
+    # New proposals pin an explicit structured key and its source digest.
+    # A legacy name-only proposal was authored against a display name, not
+    # a file key. Require that display name to still exist, and reject any
+    # distinct key collision; never substitute a file merely because its
+    # key now matches the vanished name.
+    if key is None:
+        matches = {d["key"]: d for d in docs
+                   if d["name"] == name or d["key"] == name}
+        note = next(iter(matches.values())) if len(matches) == 1 else None
+        if note is not None and note["name"] != name:
+            note = None
+    else:
+        note = match_update_target(key, docs, key_only=True)
     if note is None or (key is not None and name and note["name"] != name):
         raise ValueError(f"update target missing or ambiguous: {key or name!r}")
     expected = target.get("content_sha256")

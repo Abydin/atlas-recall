@@ -289,21 +289,39 @@ def is_corrupt_sqlite(exc: sqlite3.DatabaseError) -> bool:
 
 
 def graph_is_corrupt(db_path: Path) -> bool:
-    """Read-only integrity probe; called only for explicit --rebuild."""
+    """Side-effect-free integrity probe for a closed graph without sidecars.
+
+    Ordinary read-only SQLite can create WAL/SHM files itself for a WAL-mode
+    header. Immutable is safe only for a validated graph without sidecars,
+    under the caller's writer lock. Existing WAL contents must be included
+    by a normal read-only connection, never hidden by immutable mode.
+    """
     db_path, before = graph_storage.validate(db_path)
     if before is None or before.st_size == 0:
         return False
+    immutable = not graph_storage.has_sidecars(db_path)
+    if immutable:
+        graph_storage.no_sidecars(db_path)
     conn = None
     try:
-        conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
-        return conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]
+        uri = db_path.as_uri() + "?mode=ro" + ("&immutable=1" if immutable else "")
+        conn = sqlite3.connect(uri, uri=True)
+        corrupt = conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]
     except sqlite3.DatabaseError as exc:
-        if is_corrupt_sqlite(exc):
-            return True
-        raise
+        if not is_corrupt_sqlite(exc):
+            raise
+        corrupt = True
     finally:
         if conn is not None:
             conn.close()
+    if immutable:
+        # If a client appeared during the probe, refuse recovery rather than
+        # acting on a snapshot that might not include its WAL contents.
+        graph_storage.no_sidecars(db_path)
+        _, after = graph_storage.validate(db_path, require_db=True)
+        if graph_storage._revision(before) != graph_storage._revision(after):
+            raise CorpusMismatch("graph changed during corruption probe")
+    return corrupt
 
 
 def recover_corrupt_graph(db_path: Path, notes_dir: Path):
@@ -577,7 +595,7 @@ def _neighbors(conn, doc_id, safe, kind=None):
     out = []
     sql = "SELECT dst,kind FROM edges WHERE src=?"
     params = [doc_id]
-    if kind is not None:
+    if kind:
         sql += " AND kind=?"
         params.append(kind)
     sql += " ORDER BY dst,kind LIMIT 100"

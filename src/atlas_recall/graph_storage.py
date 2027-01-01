@@ -137,6 +137,10 @@ def open_private(path: Path):
     return fd
 
 
+def has_sidecars(db_path: Path) -> bool:
+    return any(os.path.lexists(str(db_path) + suffix) for suffix in SIDECARS)
+
+
 def no_sidecars(db_path: Path) -> None:
     """Never replace a generation with active or orphaned SQLite sidecars."""
     for suffix in SIDECARS:
@@ -150,6 +154,22 @@ def no_sidecars(db_path: Path) -> None:
 
 def _revision(st):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _same_opened_graph(by_path, by_fd, path: Path, *, windows: bool) -> bool:
+    """Compare compatible path/handle stat fields without weakening file checks.
+
+    Windows CPython path and descriptor ctime can mean creation and change
+    time respectively. Compare their common birth time when both expose it.
+    Keep full same-API revisions separately before/after the opened copy.
+    """
+    path_revision = _revision(_regular(by_path, path))
+    fd_revision = _revision(_regular(by_fd, path))
+    path_birth = getattr(by_path, "st_birthtime_ns", None)
+    fd_birth = getattr(by_fd, "st_birthtime_ns", None)
+    if windows and path_birth is not None and fd_birth is not None:
+        return (path_revision[:4], path_birth) == (fd_revision[:4], fd_birth)
+    return path_revision == fd_revision
 
 
 def _fsync_dir(path: Path):
@@ -184,7 +204,8 @@ def backup_and_replace_corrupt_graph(db_path: Path, staged: Path, expected):
     completed = False
     backup = backup_inode = None
     try:
-        if _revision(_regular(os.fstat(old_fd), db_path)) != _revision(before):
+        opened = _regular(os.fstat(old_fd), db_path)
+        if not _same_opened_graph(before, opened, db_path, windows=os.name == "nt"):
             _refuse(db_path, "graph changed while opening recovery copy")
         fd, name = tempfile.mkstemp(prefix=db_path.name + ".corrupt-", suffix=".bak", dir=db_path.parent)
         backup = Path(name)
@@ -202,7 +223,9 @@ def backup_and_replace_corrupt_graph(db_path: Path, staged: Path, expected):
                 check.update(chunk)
             if check.digest() != digest.digest():
                 _refuse(db_path, "graph bytes changed while copying")
-        if _revision(os.fstat(old_fd)) != _revision(before):
+        # Descriptor-to-descriptor comparisons use the full timestamp and
+        # ownership/link validation, including on Windows.
+        if _revision(_regular(os.fstat(old_fd), db_path)) != _revision(opened):
             _refuse(db_path, "graph changed while copying")
         if _identity(file(backup, optional=False)) != _identity(backup_inode):
             _refuse(backup, "backup changed during creation")

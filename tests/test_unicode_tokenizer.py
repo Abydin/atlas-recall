@@ -13,6 +13,7 @@ def test_unicode_combining_marks_do_not_collapse_distinct_words(tmp_path, monkey
     assert tokenize("The and the API") == ["api"]
     assert CACHE_VERSION == "lexical-v2"
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     notes = tmp_path / "notes"
     notes.mkdir()
     (notes / "mother.md").write_text("माँ", encoding="utf-8")

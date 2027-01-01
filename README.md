@@ -391,9 +391,15 @@ file. For a typical UPDATE proposal include an explicit `updates` field
 with a unique name or a path-qualified note key. The proposal binds the
 existing source digest, and apply rechecks the source identity and content
 before writing; a changed or ambiguous target is rejected rather than
-overwritten. Existing priority and unrelated frontmatter are preserved
-where applicable. Writes use atomic publication with a no-clobber ADD
-and expected-revision checks on UPDATE.
+overwritten. Legacy saved UPDATE proposals containing only a display
+name are accepted only if that exact display name still identifies an
+unambiguous note in both the display-name and file-key namespaces. Apply
+never substitutes a file whose key matches a missing display name.
+Legacy proposals without a digest cannot establish the earlier source
+revision; re-propose an UPDATE to pin that revision. Existing priority
+and unrelated frontmatter are preserved where applicable. Writes use
+atomic publication with a no-clobber ADD and expected-revision checks on
+UPDATE.
 
 This protects against stale or accidental curation, not a malicious
 process with direct access to your filesystem. Review every diff yourself,

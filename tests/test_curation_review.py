@@ -124,3 +124,52 @@ def test_approved_review_sha_matches_actual_written_bytes_and_crlf_source(tmp_pa
     assert r"-old\u000d" in review
     assert r"+actual \u202e and literal \\u202e\u0009" in review
     assert change["body"].encode("utf-8") in note.read_bytes()
+
+
+def test_legacy_saved_display_name_does_not_retarget_matching_file_key(tmp_path):
+    root = tmp_path / "notes"
+    original = root / "work" / "log.md"
+    unrelated = root / "daily.md"
+    _write(original, "daily")
+    cfg = Config(notes_dir=str(root))
+    saved = _legacy({"name": "daily", "path": str(original)})
+
+    # The original note vanished after this name-only proposal was saved;
+    # a different note has a root file key with the same spelling.
+    _write(unrelated, "Journal")
+    original.unlink()
+    unchanged = unrelated.read_bytes()
+    confirms = []
+    result = apply_ops([saved], cfg, auto_confirm=lambda op: confirms.append(op) or True)
+    assert not result["applied"] and "missing or ambiguous" in result["errors"][0]["error"]
+    assert not confirms
+    assert unrelated.read_bytes() == unchanged
+
+
+def test_legacy_unique_display_name_still_resolves_without_key_fallback(tmp_path):
+    root = tmp_path / "notes"
+    original = root / "work" / "log.md"
+    _write(original, "daily")
+    cfg = Config(notes_dir=str(root))
+    assert apply_ops([_legacy({"name": "daily"})], cfg,
+                     auto_confirm=lambda _: True)["applied"]
+    assert original.read_bytes().endswith(b"replacement\n")
+
+
+def test_legacy_path_like_name_requires_display_match_and_no_key_collision(tmp_path):
+    root = tmp_path / "notes"
+    original = root / "named.md"
+    unrelated = root / "work" / "log.md"
+    _write(original, "work/log")
+    cfg = Config(notes_dir=str(root))
+    saved = _legacy({"name": "work/log"})
+    # A slash in a legacy display name is not an explicit structured key.
+    assert apply_ops([saved], cfg, auto_confirm=lambda _: True)["applied"]
+    assert original.read_bytes().endswith(b"replacement\n")
+    _write(unrelated, "Journal")
+    result = apply_ops([saved], cfg, auto_confirm=lambda _: True)
+    assert not result["applied"]
+    unchanged = unrelated.read_bytes()
+    original.unlink()
+    result = apply_ops([saved], cfg, auto_confirm=lambda _: True)
+    assert not result["applied"] and unrelated.read_bytes() == unchanged
