@@ -9,8 +9,7 @@ allowed to touch a file; `recall distill-apply` is the separate, explicit,
 human-gated step that actually writes, and it asks before every single
 write.
 
-That split is the whole trust story: no other memory-curation tool ships
-propose-then-approve as the default, let alone as the ONLY path.
+That split is the trust story: proposals themselves never modify notes.
 
 Dedup degrade path: near-duplicate detection tries dense (semantic) recall
 first when it's configured and available, and falls back to BM25 lexical
@@ -21,13 +20,15 @@ is explicit only -- a candidate opts into UPDATE by naming its target.
 """
 from __future__ import annotations
 
+import math
 import re
 import sys
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from .bm25 import build_index, rank as bm25_rank
 from .config import Config
-from .corpus import load_corpus
+from .corpus import load_corpus, safe_root, read_note
 
 VALID_TYPES = ("feedback", "project", "user", "reference")
 
@@ -73,25 +74,57 @@ def find_duplicates(query: str, cfg: Config, docs: Optional[List[Dict]] = None, 
     if docs is None:
         docs = load_corpus(cfg.notes_dir)
 
+    # Only current, non-superseded source identities are candidates.
+    docs = [doc for doc in docs if not doc.get("superseded_by")]
+    by_key = {d["key"]: d for d in docs}
+    try:
+        root = safe_root(cfg.notes_dir)
+    except (OSError, ValueError):
+        return []
+
+    def current_source(doc):
+        try:
+            now = read_note(Path(doc["path"]), root)
+        except (OSError, ValueError, KeyError):
+            return None
+        if (now["key"] == doc["key"] and not now.get("superseded_by")
+                and doc.get("content_sha256")
+                and now["content_sha256"] == doc["content_sha256"]):
+            return now
+        return None
+
     if cfg.dense_enabled:
         try:
             from . import dense as dense_mod
             if dense_mod.ollama_reachable():
-                hits = dense_mod.query_dense(query, cfg, topn=k)
-                by_key = {d["key"]: d for d in docs}
+                hits = dense_mod.query_dense(query, cfg, topn=k, strict_index=True)
                 out = []
+                seen = set()
                 for h in hits:
-                    d = by_key.get(h["key"])
+                    d = by_key.get(h.get("key"))
+                    digest = h.get("content_sha256")
+                    distance = h.get("distance")
+                    if (not d or d["key"] in seen or not isinstance(digest, str)
+                            or not digest or digest != d.get("content_sha256")
+                            or isinstance(distance, bool) or not isinstance(distance, (int, float))
+                            or not math.isfinite(distance) or not 0 <= distance <= cfg.dense_dist_max):
+                        continue
+                    # Chroma metadata is never a returned source path, title,
+                    # description or identity. Hydrate only current corpus data.
+                    d = current_source(d)
+                    if d is None:
+                        continue
+                    seen.add(d["key"])
                     out.append({
-                        "name": h["name"],
-                        "description": d["description"] if d else "",
-                        "path": h["path"],
-                        "priority": (d or {}).get("priority", "normal"),
-                        "distance": h["distance"],
+                        "name": d["name"], "description": d["description"], "path": d["path"],
+                        "priority": d.get("priority", "normal"), "distance": distance,
                     })
-                return out
+                    if len(out) >= k:
+                        break
+                if out:
+                    return out
         except Exception as e:
-            print(f"[distill] WARN: dense dedup unavailable ({type(e).__name__}: {e}) -- degrading to BM25",
+            print(f"[distill] WARN: dense dedup unavailable ({type(e).__name__}) -- degrading to BM25",
                   file=sys.stderr)
 
     # BM25-or-nothing degrade path.
@@ -101,6 +134,7 @@ def find_duplicates(query: str, cfg: Config, docs: Optional[List[Dict]] = None, 
     out = []
     for key in hit_keys:
         d = by_key.get(key)
+        d = current_source(d) if d else None
         if not d:
             continue
         out.append({
@@ -111,15 +145,17 @@ def find_duplicates(query: str, cfg: Config, docs: Optional[List[Dict]] = None, 
 
 
 def resolve_update_target(updates_name: str, cfg: Config, docs: List[Dict]) -> Optional[Dict]:
-    """Resolve an explicit `updates: "<name>"` opt-in to its note. Only an
-    EXACT (slug-insensitive) name match is accepted -- proximity alone is
-    never enough to pick a write target."""
-    target_slug = clean_slug(updates_name)
-    matches = find_duplicates(updates_name, cfg, docs=docs, k=10)
-    for m in matches:
-        if clean_slug(m["name"]) == target_slug:
-            return m
-    return None
+    """Resolve an explicit exact name or path-relative key; reject ambiguity."""
+    key_matches = [d for d in docs if d["key"] == updates_name]
+    name_matches = [d for d in docs if d["name"] == updates_name]
+    # A path-qualified retrieval key explicitly disambiguates a duplicate name.
+    matches = key_matches if "/" in updates_name and key_matches else name_matches or key_matches
+    if len(matches) != 1:
+        return None
+    note = matches[0]
+    return {"key": note["key"], "name": note["name"], "path": note["path"],
+            "description": note["description"], "priority": note["priority"],
+            "content_sha256": note["content_sha256"]}
 
 
 def propose_op(op, name, description, body, mtype, matched_memory=None, distance=None) -> Dict:
@@ -143,6 +179,10 @@ def distill(candidates: List[Dict], cfg: Config, verbose: bool = False) -> List[
             print(f"[distill] SKIP candidate #{i}: not an object", file=sys.stderr)
             continue
 
+        if any(cand.get(field) is not None and not isinstance(cand.get(field), str)
+               for field in ("name", "description", "body", "updates")):
+            print(f"[distill] SKIP candidate #{i}: invalid string fields", file=sys.stderr)
+            continue
         raw_name = (cand.get("name") or "").strip()
         description = (cand.get("description") or "").strip()
         body = cand.get("body") or ""

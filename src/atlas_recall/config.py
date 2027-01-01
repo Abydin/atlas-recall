@@ -135,8 +135,7 @@ def resolve_chroma_dir(cfg: Config, config_path: str) -> str:
 def save_config(cfg: Config, path: str = None) -> str:
     path = path or DEFAULT_CONFIG_PATH
     path = os.path.expanduser(path)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(asdict(cfg), fh, indent=2)
-        fh.write("\n")
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True, mode=0o700)
+    from .files import atomic_write_bytes
+    atomic_write_bytes(path, (json.dumps(asdict(cfg), indent=2) + "\n").encode("utf-8"))
     return path

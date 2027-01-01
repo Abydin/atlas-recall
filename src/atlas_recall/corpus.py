@@ -1,134 +1,244 @@
-"""
-Corpus loading: scan a directory of markdown notes into doc dicts.
+"""Bounded, local Markdown corpus discovery and parsing.
 
-Reads a single configured `notes_dir` -- "read a directory you point it
-at" is the whole point of this package, no multi-project directory map,
-no per-machine hardcoding. Also keeps the dataless-file guard: on macOS, a
-directory
-synced through iCloud Drive can evict a file's local copy to a network-
-only placeholder, and reading one blocks for tens of seconds. That guard
-is cheap (an lstat, not a read) and harmless on any other OS.
+One configured directory is the trust boundary. Never descend into symlink
+or hidden directories, read symlinked/hard-linked files, special files,
+dataless placeholders or oversized notes. A symlink chosen as notes_dir
+itself is intentional and resolves once to the actual root. On POSIX,
+descriptor-relative no-follow opens protect even against ancestor replacement
+during a read; other platforms also verify containment and file identity
+before and after reading.
 """
 from __future__ import annotations
 
-import glob
+import hashlib
+import json
 import os
+from pathlib import Path
 import re
+import stat
 import sys
-import time
-from typing import Dict, List
+from typing import Dict, Iterator, List, Tuple
 
-SF_DATALESS = 0x40000000  # macOS st_flags bit for an iCloud-evicted (dataless) file
+SF_DATALESS = 0x40000000
+MAX_NOTE_BYTES = 1024 * 1024
+PRIORITY_LEVELS = ("hard-rule", "high", "normal")
+EXCLUDED_BASENAMES = {"MEMORY.md", "INDEX.md"}
+EXCLUDED_DIRS = {"_archive", ".snapshots"}
+Fingerprint = Tuple[int, int, int, int, int]
 
 
-def is_dataless(path: str) -> bool:
-    """True if `path` is a macOS dataless (iCloud-evicted) placeholder --
-    reading it would block on a network re-download. os.lstat does NOT
-    trigger a download, so this check is safe. Always False on non-macOS
-    (st_flags absent there)."""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
+def safe_root(notes_dir: str) -> Path:
+    if not notes_dir:
+        raise ValueError("notes_dir is not configured")
+    root = Path(notes_dir).expanduser().resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError("notes_dir is not a directory")
+    return root
+
+
+def _dataless(st) -> bool:
     return bool(getattr(st, "st_flags", 0) & SF_DATALESS)
 
 
-_FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n(.*)$", re.S)
+def is_dataless(path: str) -> bool:
+    try:
+        return _dataless(os.lstat(path))
+    except OSError:
+        return False
+
+
+def _valid_parts(path: Path, root: Path) -> tuple:
+    parts = path.relative_to(root).parts
+    if not parts or path.suffix != ".md" or path.name in EXCLUDED_BASENAMES:
+        raise ValueError("not an allowed Markdown note")
+    if any(part.startswith(".") or part in EXCLUDED_DIRS for part in parts):
+        raise ValueError("ignored note path")
+    return parts
+
+
+def _verify_stat(st) -> Fingerprint:
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise ValueError("not a regular singly-linked note")
+    if _dataless(st):
+        raise ValueError("dataless note")
+    if st.st_size > MAX_NOTE_BYTES:
+        raise ValueError("note exceeds size limit")
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def note_fingerprint(path: Path, root: Path) -> Fingerprint:
+    """Metadata only, never trigger file hydration. Raise for unsafe paths."""
+    path, root = Path(path), Path(root)
+    parts = _valid_parts(path, root)
+    cursor = root
+    for part in parts[:-1]:
+        cursor /= part
+        st = cursor.lstat()
+        if not stat.S_ISDIR(st.st_mode) or _dataless(st):
+            raise ValueError("unsafe directory")
+    result = _verify_stat(path.lstat())
+    if path.resolve(strict=True) != path:
+        raise ValueError("symlinked note")
+    return result
+
+
+def iter_note_paths(notes_dir: str) -> Iterator[Path]:
+    """Discover eligible notes; sorted, no symlinks or hidden directories."""
+    root = safe_root(notes_dir)
+    skipped_dataless = 0
+    for directory, dirs, files in os.walk(root, followlinks=False):
+        d = Path(directory)
+        kept = []
+        for name in sorted(dirs):
+            if name.startswith(".") or name in EXCLUDED_DIRS:
+                continue
+            try:
+                st = (d / name).lstat()
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode) and not _dataless(st):
+                kept.append(name)
+        dirs[:] = kept
+        for name in sorted(files):
+            path = d / name
+            if name.startswith(".") or name in EXCLUDED_BASENAMES or path.suffix != ".md":
+                continue
+            try:
+                note_fingerprint(path, root)
+            except (OSError, ValueError):
+                if is_dataless(path):
+                    skipped_dataless += 1
+                continue
+            if is_dataless(path):  # public helper used by callers/tests
+                skipped_dataless += 1
+                continue
+            yield path
+    if skipped_dataless:
+        print(f"[recall] {skipped_dataless} note(s) skipped (iCloud-evicted / dataless); "
+              "run `recall warm` to materialize them", file=sys.stderr)
+
+
+def _open_note(path: Path, root: Path) -> int:
+    parts = _valid_parts(path, root)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"):
+        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for part in parts[:-1]:
+                next_dir = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                os.close(directory)
+                directory = next_dir
+            return os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=directory)
+        finally:
+            os.close(directory)
+    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0))
+
+
+def read_note_text(path: Path, root: Path) -> Tuple[str, Fingerprint, str]:
+    """Return decoded note, stable identity and SHA-256 of actual bytes."""
+    before = note_fingerprint(path, root)
+    fd = _open_note(path, root)
+    try:
+        if _verify_stat(os.fstat(fd)) != before:
+            raise ValueError("note changed while opening")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            data = fh.read(MAX_NOTE_BYTES + 1)
+        if len(data) > MAX_NOTE_BYTES or _verify_stat(os.fstat(fd)) != before:
+            raise ValueError("note changed while reading or exceeded limit")
+    finally:
+        os.close(fd)
+    if note_fingerprint(path, root) != before:
+        raise ValueError("note changed while reading")
+    return data.decode("utf-8"), before, hashlib.sha256(data).hexdigest()
+
+
+def _unquote(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        try:
+            parsed = json.loads(value)
+            if isinstance(parsed, str):
+                return parsed
+        except ValueError:
+            return value[1:-1].replace('\\"', '"')
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1]
+    return value
 
 
 def read_frontmatter(text: str):
-    """Parse a note's frontmatter into a flat dict (top-level keys only).
-    Returns (frontmatter_dict, body)."""
-    fm = {}
-    m = _FRONTMATTER_RE.match(text)
-    if not m:
-        return fm, text
-    for line in m.group(1).splitlines():
-        s = line.strip()
-        if ":" in s and not line.startswith((" ", "\t")):
-            k, _, v = s.partition(":")
-            fm[k.strip()] = v.strip().strip('"')
-    return fm, m.group(2)
+    """Minimal shared parser: flat scalars and one nested metadata level."""
+    lines = text.split("\n")
+    if not lines or lines[0].strip() != "---":
+        return {}, text
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if end is None:
+        return {}, text
+    meta: Dict = {}
+    nested = None
+    for line in lines[1:end]:
+        stripped = line.strip()
+        if ":" not in stripped or stripped.startswith("#"):
+            continue
+        key, _, value = stripped.partition(":")
+        key, value = key.strip(), value.strip()
+        if not key:
+            continue
+        if not line.startswith((" ", "\t")):
+            nested = key if not value else None
+            meta[key] = _unquote(value) if value else {}
+        elif nested is not None and isinstance(meta[nested], dict):
+            meta[nested][key] = _unquote(value)
+    return meta, "\n".join(lines[end + 1:])
 
 
-PRIORITY_LEVELS = ("hard-rule", "high", "normal")
+def read_note(path: Path, root: Path) -> Dict:
+    path, root = Path(path), Path(root)
+    raw, fingerprint, digest = read_note_text(path, root)
+    meta, body = read_frontmatter(raw)
+    name = meta.get("name")
+    if not isinstance(name, str) or not name:
+        name = path.stem
+    description = meta.get("description", "")
+    if not isinstance(description, str):
+        description = ""
+    priority = meta.get("priority", "normal")
+    if priority not in PRIORITY_LEVELS:
+        priority = "normal"
+    superseded_by = meta.get("superseded-by", "")
+    return {
+        "key": path.relative_to(root).with_suffix("").as_posix(),
+        "name": name, "description": description, "priority": priority,
+        "superseded_by": superseded_by if isinstance(superseded_by, str) else "",
+        "path": str(path), "mtime": fingerprint[2] / 1_000_000_000,
+        "body": body.strip(), "tokens_text": f"{name} {description} {body}",
+        "fingerprint": fingerprint, "content_sha256": digest, "metadata": meta,
+    }
 
 
 def load_corpus(notes_dir: str) -> List[Dict]:
-    """Scan `notes_dir` recursively for *.md files; return doc dicts:
-    {key, name, description, priority, superseded_by, path, mtime, body,
-    tokens_text}. `key` is the note's path relative to `notes_dir` without
-    the .md suffix, so recursive corpora can safely contain notes with the
-    same filename or display name."""
-    notes_dir = os.path.expanduser(notes_dir)
+    try:
+        root = safe_root(notes_dir)
+    except (OSError, ValueError):
+        return []
     docs = []
-    skipped_dataless = 0
-    if not os.path.isdir(notes_dir):
-        return docs
-
-    for fpath in sorted(glob.glob(os.path.join(notes_dir, "**", "*.md"), recursive=True)):
-        base = os.path.basename(fpath)
-        if base in ("MEMORY.md", "INDEX.md"):
-            continue
-        if os.sep + "_archive" + os.sep in fpath:
-            continue
-        if os.sep + ".snapshots" + os.sep in fpath:
-            continue
-        if is_dataless(fpath):
-            skipped_dataless += 1
-            continue
+    for path in iter_note_paths(str(root)):
         try:
-            text = open(fpath, encoding="utf-8").read()
-        except OSError:
+            docs.append(read_note(path, root))
+        except (OSError, ValueError, UnicodeError):
             continue
-
-        name = os.path.splitext(base)[0]
-        fm, body = read_frontmatter(text)
-        name = fm.get("name", name)
-        description = fm.get("description", "")
-        priority = fm.get("priority", "normal")
-        if priority not in PRIORITY_LEVELS:
-            priority = "normal"
-        superseded_by = fm.get("superseded-by", "")
-        try:
-            mtime = os.path.getmtime(fpath)
-        except OSError:
-            mtime = time.time()
-
-        docs.append({
-            "key": os.path.splitext(os.path.relpath(fpath, notes_dir))[0].replace(os.sep, "/"),
-            "name": name,
-            "description": description,
-            "priority": priority,
-            "superseded_by": superseded_by,
-            "path": fpath,
-            "mtime": mtime,
-            "body": body.strip(),
-            "tokens_text": f"{name} {description} {body}",
-        })
-
-    if skipped_dataless:
-        print(
-            f"[recall] {skipped_dataless} note(s) under {notes_dir} skipped "
-            f"(iCloud-evicted / dataless) -- run `recall warm` to materialize "
-            f"them so they're searched",
-            file=sys.stderr,
-        )
-
     return docs
 
 
-# Single source of truth for what counts as a wikilink target. knowledge.py
-# imports this same pattern for its graph-edge derivation so the retrieval
-# side (this module, expands [[links]] into extra query pointers) and the
-# graph side (knowledge.py, turns them into typed edges) can never silently
-# disagree about which [[...]] spans are links again -- see
-# tests/test_knowledge.py::test_wikilink_regex_parity for the regression
-# guard. Deliberately permissive (anything but a literal `]`), because a
-# note's frontmatter `name` -- and therefore a valid link target -- may
-# itself contain spaces or slashes.
 WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
 
 
+FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+WIKILINK_PLACEHOLDER_DENYLIST = {"name", "link", "links", "their-name", "the-name", "slug"}
+
+
 def wikilinks(body: str):
-    return set(WIKILINK_RE.findall(body))
+    stripped = INLINE_CODE_RE.sub(" ", FENCED_CODE_RE.sub(" ", body))
+    return {slug for slug in WIKILINK_RE.findall(stripped)
+            if slug.lower() not in WIKILINK_PLACEHOLDER_DENYLIST}

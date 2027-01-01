@@ -1,20 +1,18 @@
-"""
-BM25 lexical retrieval -- the default, always-on retriever. Pure Python
-(rank_bm25), no external services. This is what makes `recall query` work
-immediately after `pip install`, with nothing else running.
+"""Local BM25 with positive IDF and an explicit lexical-evidence gate.
+
+RRF combines rank, not relevance.  A one-word incidental overlap should
+not become a full-confidence result merely because it ranks first.
 """
 from __future__ import annotations
 
+import math
 import re
-from typing import Dict, List, Tuple
+import unicodedata
+from collections import Counter, defaultdict
+from typing import Dict, List
 
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
-
-# Small stopword list. Necessary because a personal-notes corpus is small
-# (tens to low hundreds of docs) -- BM25's IDF assumes common words are
-# common IN THE CORPUS, and a small corpus doesn't give words like
-# "what"/"should"/"before" enough volume to be correctly downweighted, so
-# they end up driving false-positive matches on fully off-topic queries.
+_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_CJK_RE = re.compile(r"([\u3400-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f\u3040-\u30ff]+)")
 STOPWORDS = frozenset("""
 a an the this that these those is are was were be been being
 i you he she it we they me him her us them my your his its our their
@@ -27,31 +25,112 @@ in on at by for with about against between into through during
 before after above below to from up down out off over under
 again further then once here there all any both each few more most
 other some such only own same so than too very just
-and or but if
-of as
+and or but if of as s t d ll re ve m
 """.split())
+
+MAX_QUERY_CHARS = 4096
+MAX_QUERY_TERMS = 64
 
 
 def tokenize(text: str) -> List[str]:
-    return [t for t in _TOKEN_RE.findall(text.lower()) if t not in STOPWORDS]
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    tokens = []
+    for part in _CJK_RE.split(normalized):
+        if not part:
+            continue
+        if _CJK_RE.fullmatch(part):
+            # Unsegmented CJK strings: overlapping bigrams support exact
+            # phrase matches without a language model or dictionary.
+            tokens.extend([part] if len(part) == 1 else
+                          [part[i:i + 2] for i in range(len(part) - 1)])
+            continue
+        for term in _TOKEN_RE.findall(part):
+            if term not in STOPWORDS:
+                tokens.append(term)
+    return tokens
+
+
+def query_terms(query: str) -> List[str]:
+    if not isinstance(query, str) or len(query) > MAX_QUERY_CHARS:
+        return []
+    # Fail closed rather than letting a long query turn into a partial,
+    # misleading retrieval.  Repeated tokens don't amplify evidence.
+    terms = list(dict.fromkeys(tokenize(query)))
+    return terms if len(terms) <= MAX_QUERY_TERMS else []
+
+
+def idf(n: int, df: int) -> float:
+    """Positive Robertson-style IDF, including for one- and two-note corpora."""
+    return math.log1p((n - df + 0.5) / (df + 0.5))
+
+
+def ranked_postings(terms, postings, lengths, document_count, total_length,
+                    topn=15, strict=False):
+    """Rank matching postings with BM25; optionally require lexical coverage.
+
+    Relevance admission is a separate heuristic, not a probability:
+    multi-term queries need at least two distinct matched terms, at least
+    40% of distinct terms, and 30% of their informative (capped-IDF) weight. Unknown terms count toward the
+    denominator rather than disappearing. Dense retrieval can separately
+    admit a semantic match when its configured distance gate passes.
+    """
+    if not terms or not document_count or topn <= 0:
+        return []
+    term_weights = {term: min(3.0, idf(document_count,
+                                    len(postings.get(term, {})))) for term in terms}
+    total_weight = sum(term_weights.values())
+    avg_length = max(total_length / document_count, 1.0)
+    scores = defaultdict(float)
+    coverage = defaultdict(float)
+    match_count = defaultdict(int)
+    k1, b = 1.5, 0.75
+    for term in terms:
+        hits = postings.get(term, {})
+        term_idf = idf(document_count, len(hits))
+        for key, count in hits.items():
+            length = lengths[key]
+            normalizer = k1 * (1 - b + b * length / avg_length)
+            scores[key] += term_idf * count * (k1 + 1) / (count + normalizer)
+            coverage[key] += term_weights[term]
+            match_count[key] += 1
+    keys = sorted(scores, key=lambda key: (-scores[key], key))
+    if strict and len(terms) > 1:
+        keys = [key for key in keys if match_count[key] >= 2
+                and match_count[key] >= 0.40 * len(terms)
+                and coverage[key] >= 0.30 * total_weight]
+    return keys[:topn]
+
+
+class _MemoryIndex:
+    def __init__(self, docs: List[Dict]):
+        self.postings = defaultdict(dict)
+        self.lengths = {}
+        for doc in docs:
+            if doc.get("superseded_by"):
+                continue
+            counts = Counter(tokenize(doc["tokens_text"]))
+            if not counts:
+                continue
+            self.lengths[doc["key"]] = sum(counts.values())
+            for term, count in counts.items():
+                self.postings[term][doc["key"]] = count
+
+    def rank(self, query: str, topn: int, strict: bool) -> List[str]:
+        return ranked_postings(query_terms(query), self.postings, self.lengths,
+                               len(self.lengths), sum(self.lengths.values()),
+                               topn, strict)
 
 
 def build_index(docs: List[Dict]):
-    """Return (BM25Okapi instance, doc_keys_in_bm25_order), or (None, [])
-    if `docs` is empty -- BM25Okapi's constructor divides by corpus_size
-    and raises ZeroDivisionError on an empty corpus."""
+    """Return the local lexical index and its exact path keys."""
     if not docs:
         return None, []
-    from rank_bm25 import BM25Okapi
-    corpus_tokens = [tokenize(d["tokens_text"]) for d in docs]
-    bm25 = BM25Okapi(corpus_tokens)
-    return bm25, [d["key"] for d in docs]
+    docs = sorted(docs, key=lambda doc: doc["key"])
+    return _MemoryIndex(docs), [d["key"] for d in docs]
 
 
-def rank(query: str, bm25, keys: List[str], topn: int = 15) -> List[str]:
-    """Return ranked list of doc keys (best first), zero-score hits dropped."""
+def rank(query: str, bm25, keys: List[str], topn: int = 15,
+         *, strict: bool = False) -> List[str]:
     if bm25 is None or not keys:
         return []
-    scores = bm25.get_scores(tokenize(query))
-    order = sorted(range(len(scores)), key=lambda i: -scores[i])
-    return [keys[i] for i in order[:topn] if scores[i] > 0]
+    return bm25.rank(query, max(0, min(100, topn)), strict)

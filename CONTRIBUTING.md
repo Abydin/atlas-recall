@@ -2,58 +2,133 @@
 
 ## Setup
 
-```
+Use an isolated checkout and test data, not your personal notes or live
+assistant configuration. The development base path has no runtime
+package dependencies beyond Python's standard library and SQLite; the FTS5
+extension is required for graph/full-text features.
+
+```sh
 git clone https://github.com/Abydin/atlas-recall
 cd atlas-recall
-python3 -m venv .venv && source .venv/bin/activate
-pip install --upgrade pip
-pip install -e ".[dense,dev]"
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev]"
 pytest
 ```
 
-The `pip install --upgrade pip` step matters on the `>=3.9` floor this
-package claims to support: the pip bundled with a stock 3.9 venv (e.g.
-21.2.4) predates PEP 660 and rejects `pip install -e .` outright.
-
-`pip install -e ".[dense,dev]"` pulls in `chromadb` too, so the dense-path
-tests actually run. If you only care about the default (BM25) path, `pip
-install -e ".[dev]"` is enough and the dense tests will skip themselves.
+Upgrade pip when testing Python 3.9 if the bundled version predates
+editable-install support. Add `[mcp,dev]` on Python 3.10+ for MCP tests;
+add `[dense,dev]` for optional Chroma/Ollama integration work. Installing
+the extra is not proof of real dense retrieval: explicitly test with an
+isolated local index and running local model, or report that path unverified.
 
 ## Ground rules
 
-- **The default path stays dependency-free.** If a change to `retrieval.py`,
-  `bm25.py`, or `corpus.py` needs anything beyond the standard library plus
-  `rank_bm25`, that's a sign it belongs behind the `dense` extra instead.
-- **Nothing here knows about a specific person's machine or corpus.** Every
-  path is either a CLI argument or comes from the config file `recall init`
-  writes. If you catch yourself hardcoding a directory, stop.
-- **Curation stays propose-then-approve.** `distill.py` never writes a file.
-  If you're adding a new curation feature, it proposes an op; `apply.py` is
-  the only place that writes, and only after an explicit yes for that one
-  op.
-- **Re-measure before touching `retrieval.py`'s tunables.** `RRF_K`,
-  `MIN_SCORE`, `PRIORITY_WEIGHT`, `RECENCY_FLOOR` were set by measuring
-  precision/recall against a labeled should-hit corpus (see the README's
-  "measured result" section for the methodology), not by feel. No eval
-  harness ships in this repo yet -- build a small labeled query set over
-  your own notes (query, expected note names) and compare `recall query`
-  output before/after your change. Changing a tunable without re-measuring
-  is how a "small" tweak quietly makes retrieval worse.
+- **Keep the default independent of models and external services.** Base
+  retrieval should remain standard-library-only. Optional integrations
+  belong behind extras. Keep personal assistant usage and generic shell/
+  stdio hosts first-class, rather than hardcoding a coding agent.
+- **Keep Markdown authoritative and scoped.** Do not bypass source
+  containment, size and identity checks, or follow hidden/unsafe paths.
+  Derived caches must be rebuildable and must not become a stale source of
+  truth. Test malformed, changed, deleted, ambiguous and inaccessible notes.
+- **Keep curation propose-then-review.** An agent must not silently overwrite
+  a note chosen by similarity. Verify the exact destination, full reviewed
+  diff and expected source revision; test stale UPDATEs, refused or
+  interrupted writes, and no-clobber ADDs.
+- **Keep context bounded.** Test the actual CLI/MCP/hook payloads and
+  truncated excerpts using UTF-8 byte sizes, including multibyte text and
+  high-priority long notes. Byte counts are not a token estimate.
+- **Measure both hits and abstentions.** Run `recall eval --json` before
+  and after tuning lexical evidence, recency, rank fusion or dense
+  thresholds. Compare positive precision, recall, hit rate, hard-negative
+  rejection, delivered context bytes and latency. Test one-/two-note
+  corpora, multiple relevant keys, duplicated names, and non-English text.
+  If a dense service is unavailable, mark it N/A instead of comparing it as
+  a failed or empty retriever. Do not make a global benchmark claim based
+  on the built-in synthetic fixture.
+- **Use invented test data.** Never copy an actual user's note, prompt,
+  client/project details, raw chat, internal path or credentials into
+  examples, tests, logs or package contents. Public benchmark labels and
+  notes must be authored from scratch.
 
-## Tests
+## Tests and local release checks
 
-```
+```sh
 pytest tests/
+recall eval
+recall eval --json
 ```
 
-Tests build a small throwaway markdown corpus under a temp directory --
-nothing here reads or depends on any real notes.
+The built-in evaluation creates its own synthetic notes and temporary
+lexical cache. Test against representative user corpora only when they
+are explicitly authorized and stay private; publish synthetic reproduction
+cases rather than private datasets. Use a throwaway HOME and
+`ATLAS_RECALL_CONFIG` for tests of config or derived cache behavior.
+
+Verify package contents separately from the git checkout: a source test
+does not prove the installed wheel contains the same files. The CI
+workflow is configured for Python 3.9 through 3.13 on Linux, and the
+3.9 (base minimum), 3.10 (MCP minimum), and 3.13 boundaries on macOS and
+Windows. Every matrix job runs the tests and builds a wheel, then installs
+that wheel in a separate temporary virtual environment and exercises its
+actual console scripts. Python 3.10+ also starts a real MCP stdio session
+and checks retrieval, FTS search, node lookup and graph traversal;
+Python 3.9 verifies the optional MCP entry point reports its clear
+unsupported-environment diagnostic. The optional dense stack is not
+exercised by this portability matrix.
+
+To run the installation smoke locally (from a clean checkout):
+
+```sh
+python -m pip install build
+python -m build --wheel
+python scripts/smoke_wheel.py dist
+```
+
+If the target platform has a local cache of dependency wheels, pass
+`--wheelhouse /path/to/wheels` to the last command for an offline
+installation. The smoke script creates a synthetic notes corpus, fake
+home and separate config under an automatically cleaned temporary directory.
+It does not alter agent configuration, use real notes or call a model.
+Local success on one OS does not establish portability: verify the actual
+macOS/Windows CI jobs before claiming the matrix passes. Do not bump the
+release version or publish automatically as part of a source fix.
+
+## Release checks
+
+The CI workflow exercises the base package on Python 3.9 through 3.13
+on Linux, and the 3.9 (base minimum), 3.10 (MCP minimum), and 3.13
+boundaries on macOS and Windows. Every matrix job runs the tests and
+builds a wheel, then installs that wheel in a separate temporary virtual
+environment and exercises its actual console scripts. Python 3.10+
+also starts a real MCP stdio session and checks retrieval, FTS search,
+node lookup and graph traversal; Python 3.9 verifies the optional MCP
+entry point reports its clear unsupported-environment diagnostic.
+The optional dense stack is not exercised by this portability matrix.
+
+To run the installation smoke locally (from a clean checkout):
+
+```sh
+python -m pip install build
+python -m build --wheel
+python scripts/smoke_wheel.py dist
+```
+
+If the target platform has a local cache of the dependency wheels,
+pass `--wheelhouse /path/to/wheels` to the last command for an offline
+installation. The smoke script creates a synthetic notes corpus, fake
+home and separate config under an automatically cleaned temporary directory.
+It does not alter agent configuration, use real notes, or call a model.
+Local success on one OS does not establish portability: verify the actual
+macOS/Windows CI jobs before claiming the matrix passes.
 
 ## Reporting a bug
 
-Open an issue with: your OS, `recall --version` output (or the installed
-package version), the command you ran, and what you expected vs. what
-happened. If it's a retrieval-quality issue ("this should have matched but
-didn't"), include the query and a redacted excerpt of the note you expected
-back -- retrieval bugs are much easier to fix with an example than a
-description.
+Open an issue with the OS, Python version, `recall --version` (or installed
+package version and source commit), reproduction command and expected vs.
+observed behavior. For retrieval quality, include a fabricated or redacted
+note and its labeled query. For a performance report, include corpus size,
+cache state, and measured output bytes/latency. Do not post actual private
+notes, keys, full configs or credentials.

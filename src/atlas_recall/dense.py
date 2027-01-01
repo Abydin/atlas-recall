@@ -69,39 +69,40 @@ def index_dense(cfg: Config, config_path: str = None) -> int:
     ids = [d["key"] for d in docs]
     texts = [f"{d['name']}\n{d['description']}\n\n{d['body']}" for d in docs]
     metas = [
-        {"key": d["key"], "name": d["name"], "description": d["description"], "path": d["path"]}
+        {"key": d["key"], "name": d["name"], "description": d["description"], "path": d["path"],
+         "content_sha256": d.get("content_sha256", "")}
         for d in docs
     ]
     col.upsert(ids=ids, documents=texts, metadatas=metas)
     return len(ids)
 
 
-def query_dense(query: str, cfg: Config, topn: int = 15, config_path: str = None) -> List[Dict]:
+def query_dense(query: str, cfg: Config, topn: int = 15, config_path: str = None, *,
+                strict_index: bool = False) -> List[Dict]:
     """Return ranked hits from the dense collection: [{key, name, path, distance}].
     Raises on any failure (chromadb absent, Ollama down, empty/missing
     collection) -- callers (retrieval.py) catch this and fuse with BM25
     only, which is the documented degrade path."""
     col = _collection(cfg, config_path=config_path)
-    if col.count() == 0:
+    count = col.count()
+    if count == 0:
         raise RuntimeError(f"empty dense index (collection={cfg.collection!r}) -- run `recall index --dense` first")
-    res = col.query(query_texts=[query], n_results=topn)
+    res = col.query(query_texts=[query], n_results=min(count, max(1, topn)))
     hits = []
     stale = False
     for m, dist in zip(res["metadatas"][0], res["distances"][0]):
         key = m.get("key")
-        if key is None:
-            # Pre-key-format index (built before path-relative retrieval
-            # keys existed): fall back to name so we degrade to old
-            # collision-prone behaviour instead of raising, but still
-            # tell the user loudly -- a silent fallback here is exactly
-            # the kind of schema mismatch that must not go unreported.
+        if not key or not m.get("content_sha256"):
+            # Cannot establish source identity/revision for old indexes.
             stale = True
-            key = m.get("name", "")
-        hits.append({"key": key, "name": m.get("name", ""), "path": m.get("path", ""), "distance": dist})
+            continue
+        hits.append({"key": key, "name": m.get("name", ""), "path": m.get("path", ""),
+                     "distance": dist, "content_sha256": m["content_sha256"]})
     if stale:
+        if strict_index:
+            raise ValueError("dense index lacks note revision metadata; rebuild it")
         print(
-            "[recall] dense index predates the current key format and may mis-resolve "
-            "notes with duplicate filenames -- run `recall index --dense` to rebuild it.",
+            "[recall] dense index predates the current revision metadata and is ignored -- run `recall index --dense` to rebuild it.",
             file=sys.stderr,
         )
     return hits

@@ -1,55 +1,30 @@
-"""
-`recall eval` -- a measurement harness over the SAME retrieval.py/corpus.py
-this package ships, not a new subsystem bolted on the side. It exists
-because the README makes an architectural claim (BM25-first lexical
-retrieval, fused via RRF, beats a naive dense-only distance cutoff on a
-small personal corpus) and, until this module, shipped no way for a reader
-to check that claim against their own notes.
+"""Evaluate the actual retrieval bundle, not just its intermediate scores.
 
-Two arms, ported near-verbatim from a private internal measurement script
-(eval_recall.py) that had three:
-
-  hybrid      -- retrieval.score_docs() + cfg.min_score, exactly the path
-                 `recall query` uses (BM25 always, dense fused in via RRF
-                 when cfg.dense_enabled and Ollama is reachable).
-  dense-only  -- a naive baseline: dense.query_dense() ranked by raw
-                 distance, top-k, no BM25, no RRF, no priority/recency
-                 weighting. Degrades to an empty result set (never raises)
-                 when dense isn't configured or Ollama isn't reachable --
-                 the same degrade contract retrieval.py's `_dense_hits`
-                 uses, so an unconfigured dense path shows up honestly as
-                 "0 results" rather than crashing the eval run.
-
-The third arm that internal script had, `eval_deterministic`, is intentionally
-NOT here -- it measured an internal, hook-specific baseline (a MEMORY.md-index
-concept this package has no equivalent of) and dropping it turns the report
-into a clean two-way comparison.
-
-Reproducibility ceiling (see README "Measuring retrieval quality on your
-own notes" for the full statement): this harness lets you measure YOUR
-OWN corpus's BM25/hybrid hit rate and precision, and the delta from
-turning the dense path on. It does NOT reproduce the README's headline
-16.1-vs-2.9 admits-per-query number -- that came from a separate offline
-sweep across two embedding models, not from anything this harness runs.
+A label may contain one or several relevant note identifiers (relative path
+keys are preferred), or no relevant notes (a negative control). Positive
+quality and negative rejection are scored separately. The optional dense-only
+baseline is not scored when unavailable. Latency and context bytes are measured
+on the same top_pointers/format_pointer_block path as the CLI query. No notes
+are modified by the lexical evaluation.
 """
 from __future__ import annotations
 
+import math
 import os
-from typing import Dict, List, Optional, Tuple
+import time
+from dataclasses import replace
+from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 
-from .bm25 import build_index
 from .config import Config
 from .corpus import load_corpus
-from .retrieval import score_docs
+from .retrieval import format_pointer_block, top_pointers
 
-Label = Tuple[str, Optional[str]]
+Expected = Optional[Union[str, Sequence[str]]]
+Label = Tuple[str, Expected]
 
 
 def materialize_fixture(dest_dir: str, notes: Dict[str, str]) -> str:
-    """Write the built-in synthetic fixture's {filename: content} map to
-    `dest_dir` and return it. Used to give `recall eval` (no --labels) a
-    real, self-contained corpus to run against without ever touching the
-    user's own configured notes_dir."""
+    """Write synthetic fixture notes so a default benchmark never uses personal notes."""
     os.makedirs(dest_dir, exist_ok=True)
     for filename, content in notes.items():
         with open(os.path.join(dest_dir, filename), "w", encoding="utf-8") as fh:
@@ -57,143 +32,282 @@ def materialize_fixture(dest_dir: str, notes: Dict[str, str]) -> str:
     return dest_dir
 
 
-def precision_at_k(results: List[str], expected: Optional[str]) -> float:
-    """Fraction of `results` that are the expected hit. For a negative
-    control (expected is None), precision is "did we correctly return
-    nothing" -- 1.0 if results is empty, else 0.0."""
+def parse_labels(raw) -> List[Label]:
+    """Validate a JSON label file. Do not infer an omitted expected field as negative."""
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("labels must be a nonempty JSON array")
+    labels = []
+    for i, item in enumerate(raw, start=1):
+        if (not isinstance(item, dict) or not isinstance(item.get("query"), str)
+                or not item["query"].strip() or "expected" not in item):
+            raise ValueError(f"label {i} requires a nonempty query and explicit expected field")
+        expected = item["expected"]
+        if expected is not None and not (
+            isinstance(expected, str) and expected.strip()
+            or isinstance(expected, list) and all(
+                isinstance(key, str) and key.strip() for key in expected
+            )
+        ):
+            raise ValueError(f"label {i}: expected must be a note key, list of keys, or null")
+        labels.append((item["query"], expected))
+    return labels
+
+
+def _expected_set(expected: Expected) -> Set[str]:
     if expected is None:
-        return 1.0 if not results else 0.0
-    if not results:
+        return set()
+    if isinstance(expected, str):
+        return {expected}
+    return set(expected)
+
+
+def precision_at_k(results: List[str], expected: Expected) -> float:
+    """Fraction of distinct delivered note IDs that are relevant.
+
+    The negative-control compatibility convention is 1 for an empty result,
+    0 otherwise. run_eval reports rejection separately, not in positive
+    precision. Results may include graph expansions beyond the top-k limit.
+    """
+    expected_set = _expected_set(expected)
+    if not expected_set:
+        return float(not results)
+    result_set = set(results)
+    if not result_set:
         return 0.0
-    hits = sum(1 for r in results if r == expected)
-    return hits / len(results)
+    return len(result_set & expected_set) / len(result_set)
 
 
-def hit_at_k(results: List[str], expected: Optional[str]) -> float:
-    """1.0 if the expected name appears anywhere in `results` (or, for a
-    negative control, if `results` is empty), else 0.0. Each label has at
-    most one expected name, so this is really "hit@k" rather than a
-    multi-relevant recall@k."""
-    if expected is None:
-        return 1.0 if not results else 0.0
-    return 1.0 if expected in results else 0.0
+def recall_at_k(results: List[str], expected: Expected) -> float:
+    """Fraction of relevant note IDs delivered; negatives use the same convention."""
+    expected_set = _expected_set(expected)
+    if not expected_set:
+        return float(not results)
+    return len(set(results) & expected_set) / len(expected_set)
 
 
-def _dense_only_names(query: str, cfg: Config, docs_by_key: Dict[str, Dict], k: int) -> List[str]:
-    """Naive dense-only baseline: raw distance ranking, top-k, no BM25, no
-    RRF, no priority/recency weighting -- the thing the README's dense-only
-    cutoff claim is contrasted against. Adapter over dense.query_dense():
-    that function returns {key, name, path, distance} dicts keyed by the
-    retrieval key, not the display name a label expects, so this resolves
-    key -> the doc's actual `name` field via the loaded corpus (falling
-    back to the hit's own `name` if the key isn't in this corpus, which
-    shouldn't happen but shouldn't raise either).
+def hit_at_k(results: List[str], expected: Expected) -> float:
+    """At least one relevant note delivered; negatives are scored as correct rejection."""
+    expected_set = _expected_set(expected)
+    if not expected_set:
+        return float(not results)
+    return float(bool(set(results) & expected_set))
 
-    Never raises: chromadb absent, Ollama unreachable, or an empty/missing
-    dense index all just mean "dense arm has nothing to say" -- reported
-    as an empty result list, exactly like retrieval.py's own dense
-    degrade path."""
+
+def _dense_backend(cfg: Config):
+    """Return an explicitly available backend or a status, never a pretend baseline."""
     if not cfg.dense_enabled:
-        return []
+        return None, "disabled"
     try:
         from . import dense as dense_mod
-    except ImportError:
-        return []
-    if not dense_mod.ollama_reachable():
-        return []
-    try:
-        hits = dense_mod.query_dense(query, cfg, topn=k)
+        if not dense_mod.ollama_reachable():
+            return None, "unavailable"
     except Exception:
-        return []
-    names = []
-    for h in hits[:k]:
-        doc = docs_by_key.get(h["key"])
-        names.append(doc["name"] if doc else h.get("name", h["key"]))
-    return names
+        return None, "unavailable"
+    return dense_mod.query_dense, "available"
 
 
-def _hybrid_names(query: str, docs: List[Dict], cfg: Config, bm25, keys, k: int) -> List[str]:
-    """The path `recall query` actually uses: BM25 always, dense fused in
-    via RRF when configured/reachable, admission-gated by cfg.min_score
-    (score_docs drops anything under the floor before this ever sees it)."""
-    scored = score_docs(query, docs, cfg, bm25=bm25, keys=keys)
-    return [doc["name"] for doc, _ in scored[:k]]
+def _resolve_expected(expected: Expected, known_keys, by_name):
+    """Resolve stable keys first, then unique legacy display names.
+
+    Ambiguous and missing labels invalidate the row rather than silently
+    awarding/withholding credit for an unresolvable ground truth.
+    """
+    keys, missing, ambiguous = set(), set(), set()
+    for value in _expected_set(expected):
+        if value in known_keys:
+            keys.add(value)
+        elif len(by_name.get(value, [])) == 1:
+            keys.add(by_name[value][0])
+        elif value in by_name:
+            ambiguous.add(value)
+        else:
+            missing.add(value)
+    return sorted(keys), missing, ambiguous
 
 
-def run_eval(cfg: Config, labels: List[Label], docs: Optional[List[Dict]] = None, k: int = 3) -> Dict:
-    """Run both arms over every (query, expected) pair. Returns
-    {rows: [...], summary: {...}, missing: [...]}. `missing` lists any
-    expected name in `labels` that isn't actually in the loaded corpus --
-    a labeled set drifting out of sync with its corpus should be visible,
-    not silently scored as a miss."""
-    if docs is None:
-        docs = load_corpus(cfg.notes_dir)
-    docs_by_key = {d["key"]: d for d in docs}
-    known_names = {d["name"] for d in docs}
-    bm25, keys = build_index(docs)
+def _mean(values):
+    return sum(values) / len(values) if values else None
 
-    missing = sorted({name for _, name in labels if name and name not in known_names})
+
+def _percentile(values, fraction):
+    """Linear interpolation across observed samples, no external dependency."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    rank = (len(ordered) - 1) * fraction
+    lower, upper = math.floor(rank), math.ceil(rank)
+    return ordered[lower] + (rank - lower) * (ordered[upper] - ordered[lower])
+
+
+def run_eval(cfg: Config, labels: List[Label], docs: Optional[List[Dict]] = None,
+             k: int = 3, *, cache_parent=None) -> Dict:
+    """Evaluate delivered note IDs, actual rendered context bytes and latency.
+
+    By default every timed actual query loads the corpus, retrieves pointers,
+    and renders the returned context just as the CLI query does. If explicit
+    docs are supplied (for a synthetic/in-memory test), timings exclude reads.
+    CLI process startup, hook-specific rules, and downstream model calls are
+    excluded. One label-resolving corpus read occurs before timing.
+    """
+    if not isinstance(k, int) or isinstance(k, bool) or k < 1:
+        raise ValueError("k must be a positive integer")
+    query_cfg = replace(cfg, top_k=k)
+    label_docs = load_corpus(cfg.notes_dir) if docs is None else docs
+    known_keys = {d["key"] for d in label_docs}
+    by_name = {}
+    for d in label_docs:
+        by_name.setdefault(d["name"], []).append(d["key"])
+    now = time.time()
+    dense_query, dense_status = _dense_backend(query_cfg)
 
     rows = []
+    missing, ambiguous = set(), set()
     for query, expected in labels:
-        dense_res = _dense_only_names(query, cfg, docs_by_key, k)
-        hybrid_res = _hybrid_names(query, docs, cfg, bm25, keys, k)
-        rows.append({
-            "query": query,
-            "expected": expected,
-            "dense": dense_res,
-            "hybrid": hybrid_res,
-            "dense_p": precision_at_k(dense_res, expected),
-            "dense_hit": hit_at_k(dense_res, expected),
-            "hybrid_p": precision_at_k(hybrid_res, expected),
-            "hybrid_hit": hit_at_k(hybrid_res, expected),
-        })
+        expected_keys, row_missing, row_ambiguous = _resolve_expected(expected, known_keys, by_name)
+        missing.update(row_missing)
+        ambiguous.update(row_ambiguous)
+        valid = not row_missing and not row_ambiguous
+        positive = bool(expected_keys)
 
-    n = len(rows) or 1
+        # Time the actual top_pointers + formatter path (not an intermediate score array).
+        start = time.perf_counter()
+        pointers = top_pointers(query, query_cfg, docs=docs, now=now,
+                                cache_parent=cache_parent)
+        rendered = format_pointer_block(pointers)
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        hybrid_res = [p["key"] for p in pointers]
+
+        dense_res, dense_ms = [], None
+        if dense_query is not None:
+            start = time.perf_counter()
+            try:
+                # Raw top-k must come from a verified current index. Do not
+                # reward legacy, missing or partial/stale rows as a good abstention.
+                hits = dense_query(query, query_cfg, topn=k, strict_index=True)[:k]
+                current_docs = load_corpus(cfg.notes_dir) if docs is None else docs
+                digests = {d["key"]: d.get("content_sha256") for d in current_docs}
+                if not hits or any(
+                    not digests.get(h.get("key")) or
+                    h.get("content_sha256") != digests[h["key"]]
+                    for h in hits
+                ):
+                    raise ValueError("unverified dense index")
+                dense_res = [h["key"] for h in hits]
+                dense_ms = (time.perf_counter() - start) * 1000
+            except Exception:
+                # An absent/broken index is not a correct rejection. Disable the
+                # whole baseline so aggregate comparisons use the same label set.
+                dense_query, dense_status = None, "error"
+
+        row = {
+            "query": query, "expected": expected, "expected_keys": expected_keys,
+            "label_valid": valid, "positive": positive,
+            "dense": dense_res, "hybrid": hybrid_res,
+            "dense_ms": dense_ms, "hybrid_ms": elapsed_ms,
+            "context_bytes": len(rendered.encode("utf-8")),
+        }
+        for name, results, available in (
+            ("hybrid", hybrid_res, True), ("dense", dense_res, dense_ms is not None)
+        ):
+            row[f"{name}_p"] = precision_at_k(results, expected_keys) if valid and positive and available else None
+            row[f"{name}_recall"] = recall_at_k(results, expected_keys) if valid and positive and available else None
+            row[f"{name}_hit"] = hit_at_k(results, expected_keys) if valid and positive and available else None
+            row[f"{name}_rejection"] = float(not results) if valid and not positive and available else None
+        rows.append(row)
+
+    if dense_status != "available":
+        for row in rows:
+            # Do not present an incomplete baseline as a real comparison.
+            for name in ("p", "recall", "hit", "rejection"):
+                row[f"dense_{name}"] = None
+
+    valid_rows = [row for row in rows if row["label_valid"]]
     summary = {
-        "n": len(rows),
-        "dense_precision": sum(r["dense_p"] for r in rows) / n,
-        "dense_hit_rate": sum(r["dense_hit"] for r in rows) / n,
-        "hybrid_precision": sum(r["hybrid_p"] for r in rows) / n,
-        "hybrid_hit_rate": sum(r["hybrid_hit"] for r in rows) / n,
+        "n": len(rows), "n_valid": len(valid_rows),
+        "n_positive": sum(row["positive"] for row in valid_rows),
+        "n_negative": sum(not row["positive"] for row in valid_rows),
     }
-    return {"rows": rows, "summary": summary, "missing": missing}
+    for arm in ("hybrid", "dense"):
+        for metric, field in (
+            ("precision", "p"), ("recall", "recall"),
+            ("hit_rate", "hit"), ("rejection_rate", "rejection"),
+        ):
+            summary[f"{arm}_{metric}"] = _mean(
+                [row[f"{arm}_{field}"] for row in valid_rows if row[f"{arm}_{field}"] is not None]
+            )
+    latency = [row["hybrid_ms"] for row in rows]
+    sizes = [row["context_bytes"] for row in rows]
+    summary.update(
+        hybrid_p50_ms=_percentile(latency, 0.50),
+        hybrid_p95_ms=_percentile(latency, 0.95),
+        context_p50_bytes=_percentile(sizes, 0.50),
+        context_p95_bytes=_percentile(sizes, 0.95),
+        context_max_bytes=max(sizes, default=0),
+        hybrid_max_returned=max((len(row["hybrid"]) for row in rows), default=0),
+    )
+    return {
+        "rows": rows, "summary": summary, "missing": sorted(missing), "ambiguous": sorted(ambiguous),
+        "dense_status": dense_status,
+        "timing_scope": "corpus read + retrieval + render" if docs is None else "in-memory retrieval + render",
+    }
+
+
+def _pct(value):
+    return "N/A" if value is None else f"{value:.2%}"
+
+
+def _mark(row, arm):
+    if not row["label_valid"]:
+        return "INVALID"
+    value = row[f"{arm}_hit"] if row["positive"] else row[f"{arm}_rejection"]
+    if value is None:
+        return "N/A"
+    if row["positive"]:
+        return "HIT" if value else "miss"
+    return "EMPTY" if value else "FALSE+"
+
+
+def _short(text, width):
+    text = str(text).replace("\n", " ").replace("\r", " ")
+    return text if len(text) <= width else text[:width - 1] + "…"
 
 
 def format_report(result: Dict, k: int, source: str) -> str:
     rows = result["rows"]
     summary = result["summary"]
     lines = [f"recall eval -- corpus: {source}  (k={k}, n={summary['n']} labeled queries)", ""]
-
     if result["missing"]:
-        lines.append("WARNING -- expected names not found in this corpus (labels out of sync):")
-        for name in result["missing"]:
-            lines.append(f"  {name}")
-        lines.append("")
-
-    lines.append(f"{'query':<58} {'expected':<40} {'dense@k':<8} {'hybrid@k':<8}")
-    lines.append("-" * 118)
-    for r in rows:
-        expected = r["expected"] or "(none)"
-        d_mark = "HIT" if r["dense_hit"] else "miss"
-        h_mark = "HIT" if r["hybrid_hit"] else "miss"
-        lines.append(f"{r['query']:<58} {expected:<40} {d_mark:<8} {h_mark:<8}")
-
-    lines.append("")
-    lines.append(f"dense-only  (raw top-k by distance, no cutoff, no fusion)  precision@{k}={summary['dense_precision']:.2%}  hit@{k}={summary['dense_hit_rate']:.2%}")
-    lines.append(f"hybrid RRF  (this package's default)  precision@{k}={summary['hybrid_precision']:.2%}  hit@{k}={summary['hybrid_hit_rate']:.2%}")
-    lines.append("")
-    if rows and all(not r["dense"] for r in rows):
+        lines.append("WARNING -- missing note IDs (excluded labels): " + ", ".join(result["missing"]))
+    if result["ambiguous"]:
+        lines.append("WARNING -- ambiguous display names; use path keys (excluded labels): " + ", ".join(result["ambiguous"]))
+    lines += [
+        f"Valid labels: {summary['n_valid']} ({summary['n_positive']} positive, {summary['n_negative']} negative controls)",
+        f"{'query':<58} {'expected':<40} {'dense':<8} {'actual':<8}",
+        "-" * 118,
+    ]
+    for row in rows:
+        expected = ", ".join(sorted(_expected_set(row["expected"]))) or "(none)"
+        lines.append(f"{_short(row['query'],58):<58} {_short(expected,40):<40} {_mark(row,'dense'):<8} {_mark(row,'hybrid'):<8}")
+    lines += ["", "Positive labels only; precision/recall cover the delivered bundle."]
+    for arm, label in (("dense", "dense-only raw top-k"), ("hybrid", "actual recall query (hybrid RRF)")):
         lines.append(
-            "dense-only arm returned nothing for every query -- dense retrieval isn't "
-            "configured/reachable for this corpus (needs `recall index --dense`, the "
-            "`[dense]` extra, and a running Ollama). The hybrid numbers above are this "
-            "package's real BM25-only behavior on this corpus."
+            f"{label}: precision={_pct(summary[f'{arm}_precision'])} "
+            f"recall={_pct(summary[f'{arm}_recall'])} "
+            f"hit={_pct(summary[f'{arm}_hit_rate'])}; "
+            f"negative rejection={_pct(summary[f'{arm}_rejection_rate'])}"
         )
-    lines.append(
-        "This number is NOT the README's 16.1-vs-2.9 admits-per-query headline -- that "
-        "came from an offline cutoff sweep across two embedding models, not from this "
-        "harness. See the README's \"Measuring retrieval quality on your own notes\" "
-        "section for what this run does and doesn't prove."
-    )
+    if result["dense_status"] != "available":
+        lines.append(f"Dense-only baseline: N/A ({result['dense_status']}); not treated as an empty successful retrieval.")
+    if rows:
+        lines += [
+            f"Actual query latency ({result['timing_scope']}): p50={summary['hybrid_p50_ms']:.2f} ms, "
+            f"p95={summary['hybrid_p95_ms']:.2f} ms (excludes CLI startup and hook-only rules).",
+            f"Rendered context: p50={summary['context_p50_bytes']:.0f} bytes, "
+            f"p95={summary['context_p95_bytes']:.0f} bytes, max={summary['context_max_bytes']} bytes; "
+            f"max returned notes={summary['hybrid_max_returned']} (includes linked extras).",
+        ]
+    lines += [
+        "Fixture results are not a general benchmark, and do not reproduce the historical "
+        "16.1-vs-2.9 dense-cutoff sweep. Compare on your own labeled corpus.",
+    ]
     return "\n".join(lines)

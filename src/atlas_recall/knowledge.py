@@ -12,17 +12,11 @@ point it at, nothing more. What it does: frontmatter parsing, wikilink
 edge derivation, FTS5 search, recursive trace, and divergence tracking for
 stale links.
 
-Known limitation (see this package's README, "Known limitation" section):
-`index` (incremental) only re-derives edges for docs it re-parses this
-pass. An edge whose TARGET doc was deleted or renamed, but whose SOURCE
-doc was untouched this pass, is never re-derived, so it never gets a
-chance to self-heal -- it sits flagged `divergence=1` forever, and the
-only thing that clears it is a full `rebuild`.
+Index generations commit atomically; target divergence is recomputed on
+every successful pass, including unchanged source notes.
 """
 from __future__ import annotations
 
-import errno
-import fcntl
 import hashlib
 import json
 import os
@@ -32,20 +26,14 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from .corpus import WIKILINK_RE  # shared with retrieval.py's wikilink
-# expansion; see corpus.py's WIKILINK_RE docstring. Do NOT redefine a
-# second pattern here -- that's exactly the divergence bug this import
-# closes (see test_knowledge.py::test_wikilink_regex_parity).
+from . import graph_storage
+
+from .corpus import (
+    WIKILINK_RE, wikilinks, read_frontmatter, safe_root,
+    iter_note_paths, note_fingerprint, read_note_text,
+)
 
 HEADING_RE = re.compile(r"^#\s+(.+)$", re.MULTILINE)
-FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
-INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
-
-# Wikilink slugs that are placeholder/syntax-example prose (e.g. "see
-# [[name]] for how to link"), never real targets. Deliberately conservative:
-# only exact, unambiguous placeholder tokens, so a real doc happening to be
-# named e.g. "reference-slug" is never dropped by accident.
-WIKILINK_PLACEHOLDER_DENYLIST = {"name", "link", "links", "their-name", "the-name", "slug"}
 
 DDL = """
 PRAGMA journal_mode = WAL;
@@ -66,6 +54,7 @@ CREATE TABLE IF NOT EXISTS docs (
   body        TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_docs_type ON docs(type);
+CREATE TABLE IF NOT EXISTS docs_fingerprint (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL);
 
 CREATE TABLE IF NOT EXISTS edges (
   src           TEXT NOT NULL,
@@ -102,94 +91,19 @@ END;
 
 
 def extract_wikilinks(body: str):
-    stripped = FENCED_CODE_RE.sub(" ", body)
-    stripped = INLINE_CODE_RE.sub(" ", stripped)
-    return {
-        slug for slug in WIKILINK_RE.findall(stripped)
-        if slug.lower() not in WIKILINK_PLACEHOLDER_DENYLIST
-    }
-
-
-def _retry_eagain(fn, retries=6, base_delay=0.05):
-    """A process reading a cloud-synced-drive file (iCloud, Dropbox, etc.)
-    can get a transient EAGAIN mid-read. Retry a small bounded number of
-    times with backoff; anything else (e.g. ENOENT) raises immediately."""
-    last_err = None
-    for attempt in range(retries):
-        try:
-            return fn()
-        except OSError as e:
-            if e.errno == errno.EAGAIN:
-                last_err = e
-                time.sleep(base_delay * (2 ** attempt))
-                continue
-            raise
-    raise OSError(errno.EAGAIN, "persistent EAGAIN") from last_err
-
-
-def _read_text(path: Path) -> str:
-    return _retry_eagain(lambda: path.read_text(encoding="utf-8", errors="replace"))
-
-
-def _unquote(v: str) -> str:
-    v = v.strip()
-    if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
-        return v[1:-1].replace('\\"', '"')
-    if len(v) >= 2 and v[0] == "'" and v[-1] == "'":
-        return v[1:-1]
-    return v
+    return wikilinks(body)
 
 
 def parse_frontmatter(text: str):
-    """Minimal frontmatter parser -- stdlib only. Handles a `---` fenced
-    block of flat `key: value` lines plus one level of 2-space-indented
-    nesting. Returns (meta_dict, body_text)."""
-    if not text.startswith("---"):
-        return {}, text
-    lines = text.split("\n")
-    if lines[0].strip() != "---":
-        return {}, text
-    end_idx = None
-    for i in range(1, len(lines)):
-        if lines[i].strip() == "---":
-            end_idx = i
-            break
-    if end_idx is None:
-        return {}, text
-    fm_lines = lines[1:end_idx]
-    body = "\n".join(lines[end_idx + 1:])
-    meta: Dict = {}
-    nested_key = None
-    for line in fm_lines:
-        if not line.strip():
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        stripped = line.strip()
-        if ":" not in stripped:
-            continue
-        if indent == 0:
-            key, _, val = stripped.partition(":")
-            key, val = key.strip(), val.strip()
-            if val == "":
-                nested_key = key
-                meta[key] = {}
-            else:
-                nested_key = None
-                meta[key] = _unquote(val)
-        elif nested_key is not None:
-            nk, _, nv = stripped.partition(":")
-            if not isinstance(meta.get(nested_key), dict):
-                meta[nested_key] = {}
-            meta[nested_key][nk.strip()] = _unquote(nv.strip())
-    return meta, body
+    return read_frontmatter(text)
 
 
 def infer_type(meta: Dict, filename_stem: str) -> str:
+    if isinstance(meta.get("type"), str) and meta["type"]:
+        return meta["type"]
     m = meta.get("metadata")
     if isinstance(m, dict) and m.get("type"):
         return m["type"]
-    if isinstance(meta.get("type"), str) and meta["type"]:
-        return meta["type"]
     for prefix, t in (("feedback-", "feedback"), ("reference-", "reference"),
                       ("project-", "project"), ("idea-", "idea")):
         if filename_stem.startswith(prefix):
@@ -211,36 +125,23 @@ def sha256_of(text: str) -> str:
 
 
 def _enumerate_files(notes_dir: Path) -> List[Path]:
-    if not notes_dir.is_dir():
-        return []
-    out = []
-    for f in sorted(notes_dir.rglob("*.md")):
-        if "_archive" in f.parts or ".snapshots" in f.parts:
-            continue
-        out.append(f)
-    return out
+    return sorted(iter_note_paths(str(notes_dir)))
 
 
-def parse_doc(path: Path) -> Dict:
-    raw = _read_text(path)
+def parse_doc(path: Path, root: Path = None) -> Dict:
+    root = root if root is not None else safe_root(str(path.parent))
+    path = Path(path).absolute()
+    raw, fingerprint, content_hash = read_note_text(path, root)
     meta, body = parse_frontmatter(raw)
     stem = path.stem
     doc_id = meta.get("name") if isinstance(meta.get("name"), str) and meta.get("name") else stem
     doc_type = infer_type(meta, stem) if meta else "doc"
     title = infer_title(meta, body, stem)
     description = meta.get("description", "") if isinstance(meta.get("description"), str) else ""
-    # The normal incremental path must distinguish edits made within one
-    # second; second-resolution mtimes silently skipped those changes.
-    # Nanoseconds, not seconds -- distinct from corpus.py's doc["mtime"]
-    # (epoch seconds). Named mtime_ns everywhere it crosses an API boundary
-    # (this dict, the docs table, node()/list_docs()) so the unit is never
-    # ambiguous to a caller.
-    mtime_ns = path.stat().st_mtime_ns
-    content_hash = sha256_of(raw)
     return {
         "id": doc_id, "type": doc_type, "title": title, "description": description,
-        "path": str(path), "mtime_ns": mtime_ns, "hash": content_hash, "body": body,
-        "meta": meta,
+        "path": str(path), "mtime_ns": fingerprint[2], "hash": content_hash, "body": body,
+        "meta": meta, "fingerprint": json.dumps(fingerprint),
     }
 
 
@@ -262,17 +163,31 @@ def _lock_path(db_path: Path) -> Path:
     return Path(str(db_path) + ".lock")
 
 
-def acquire_writer_lock(db_path: Path, timeout: float = 60.0, poll: float = 0.5):
+def _try_lock(fh) -> None:
+    if os.name == "nt":
+        import msvcrt
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def acquire_writer_lock(db_path: Path, timeout: float = 60.0, poll: float = 0.5,
+                        *, private_parent: bool = True):
+    db_path, _ = graph_storage.validate(db_path, create_parent=True, private_parent=private_parent)
     lock_path = _lock_path(db_path)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fh = open(str(lock_path), "w")
-    deadline = time.time() + timeout
+    fh = os.fdopen(graph_storage.open_private(lock_path), "r+b")
+    if os.name == "nt" and os.fstat(fh.fileno()).st_size == 0:
+        fh.write(b"\0")
+        fh.flush()
+    deadline = time.monotonic() + timeout
     while True:
         try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _try_lock(fh)
             return fh
         except OSError:
-            if time.time() >= deadline:
+            if time.monotonic() >= deadline:
                 fh.close()
                 raise WriterLockBusy()
             time.sleep(poll)
@@ -280,7 +195,13 @@ def acquire_writer_lock(db_path: Path, timeout: float = 60.0, poll: float = 0.5)
 
 def release_writer_lock(fh) -> None:
     try:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
     finally:
         fh.close()
 
@@ -321,19 +242,41 @@ def _check_or_stamp_corpus(conn: sqlite3.Connection, notes_dir: str) -> None:
         )
 
 
-def connect(db_path: Path, fresh: bool = False, notes_dir: str = None) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    if fresh and db_path.exists():
-        db_path.unlink()
-        for ext in ("-wal", "-shm"):
-            p = Path(str(db_path) + ext)
-            if p.exists():
-                p.unlink()
-    conn = sqlite3.connect(str(db_path))
-    conn.executescript(DDL)
-    conn.commit()
-    if notes_dir is not None:
-        _check_or_stamp_corpus(conn, notes_dir)
+def connect(db_path: Path, fresh: bool = False, notes_dir: str = None,
+            read_only: bool = False) -> sqlite3.Connection:
+    try:
+        db_path, existing = graph_storage.validate(
+            db_path, create_parent=not read_only, require_db=read_only)
+    except (graph_storage.UnsafeGraphStorage, OSError) as exc:
+        raise CorpusMismatch(str(exc) if isinstance(exc, graph_storage.UnsafeGraphStorage)
+                             else "safe graph index unavailable -- run `recall index` first") from exc
+    if fresh and (read_only or existing is not None):
+        # The CLI uses transactional reset=True, not destructive path deletion.
+        raise CorpusMismatch("refusing destructive fresh open; use `recall index --rebuild`")
+    if not read_only and existing is None:
+        fd = graph_storage.open_private(db_path)
+        os.close(fd)
+    # Open only an already-created and validated path. SQLite cannot create
+    # an accidentally broader file via its default permissions.
+    db_path, before = graph_storage.validate(db_path, require_db=True)
+    conn = sqlite3.connect(db_path.as_uri() + ("?mode=ro" if read_only else "?mode=rw"), uri=True)
+    try:
+        _, current = graph_storage.validate(db_path, require_db=True)
+        if (before.st_dev, before.st_ino) != (current.st_dev, current.st_ino):
+            raise CorpusMismatch("graph database identity changed while opening")
+        if read_only:
+            _require_generation(conn, notes_dir)
+        else:
+            conn.executescript(DDL)
+            conn.commit()
+            if notes_dir is not None:
+                _check_or_stamp_corpus(conn, notes_dir)
+        # SQLite derives rollback/WAL/SHM permissions from the main file.
+        # Recheck artifacts before returning any connection to callers.
+        graph_storage.validate(db_path, require_db=True)
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -391,192 +334,232 @@ def upsert_edge(conn, src, dst, kind, known_ids, now) -> int:
     return divergence
 
 
-def run_index_pass(conn, notes_dir: Path, full: bool = True) -> Dict:
-    """Shared body of `recall index`/`recall index --full`/`recall rebuild`.
-    full=True treats every discovered doc as changed."""
-    discovered = _enumerate_files(notes_dir)
-    existing_paths = {r[0]: r for r in conn.execute("SELECT path, id, mtime, hash FROM docs")}
+def run_index_pass(conn, notes_dir: Path, full: bool = True, reset: bool = False) -> Dict:
+    """Publish the document and edge generation in one SQLite transaction.
+
+    Build staging rows from bounded source reads before writing; a failed scan,
+    duplicate id or edge write keeps the previous generation intact.
+    """
+    root = safe_root(str(notes_dir))
+    stamp = conn.execute("SELECT value FROM meta WHERE key='notes_dir'").fetchone()
+    if not reset and stamp and stamp[0] != _normalize_notes_dir(str(notes_dir)):
+        raise CorpusMismatch("index belongs to a different corpus -- rebuild explicitly")
+    discovered = _enumerate_files(root)
+    existing = {} if reset else {
+        r[0]: r for r in conn.execute(
+            "SELECT d.path, d.id, d.mtime, d.hash, f.fingerprint FROM docs d "
+            "LEFT JOIN docs_fingerprint f ON f.id=d.id")
+    }
     discovered_paths = {str(f) for f in discovered}
-
-    removed = 0
-    for path_str, (_, doc_id, _, _) in list(existing_paths.items()):
-        if path_str not in discovered_paths:
-            conn.execute("DELETE FROM docs WHERE id = ?", (doc_id,))
-            conn.execute("DELETE FROM edges WHERE src = ?", (doc_id,))
-            removed += 1
-
-    changed_docs = []
-    unchanged = 0
+    removed_paths = set(existing) - discovered_paths
+    changed_docs, unchanged_rows = [], []
+    ids = {}
     for path in discovered:
         path_str = str(path)
-        prior = existing_paths.get(path_str)
-        try:
-            mtime = path.stat().st_mtime_ns
-        except OSError:
-            continue
-        if (not full) and prior is not None and prior[2] == mtime:
-            unchanged += 1
-            continue
-        d = parse_doc(path)
-        # A frontmatter name is the graph ID. If it changed for an existing
-        # path, discard the former ID instead of leaving a stale, searchable
-        # duplicate row behind.
-        if prior is not None and prior[1] != d["id"]:
-            conn.execute("DELETE FROM docs WHERE id = ?", (prior[1],))
-            conn.execute("DELETE FROM edges WHERE src = ?", (prior[1],))
+        prior = existing.get(path_str)
+        # Any read error aborts this generation rather than silently mixing
+        # prior rows with new rows. Intentionally filtered paths are removed.
+        fingerprint = json.dumps(note_fingerprint(path, root))
+        if not full and prior is not None and prior[4] == fingerprint:
+            doc_id = prior[1]
+            unchanged_rows.append((doc_id, prior[2], fingerprint))
+        else:
+            d = parse_doc(path, root)
+            doc_id = d["id"]
+            if not full and prior is not None and prior[1] == doc_id and prior[3] == d["hash"]:
+                unchanged_rows.append((doc_id, d["mtime_ns"], d["fingerprint"]))
+            else:
+                changed_docs.append(d)
+        if doc_id in ids:
+            raise ValueError(f"duplicate note id {doc_id!r}: {ids[doc_id]!r} and {path_str!r}")
+        ids[doc_id] = path_str
 
-        # Two files claiming the same graph ID cannot be represented without
-        # silently replacing one another. Fail the index pass loudly instead.
-        owner = conn.execute("SELECT path FROM docs WHERE id = ?", (d["id"],)).fetchone()
-        if owner is not None and owner[0] != path_str:
-            raise ValueError(
-                f"duplicate note id {d['id']!r}: {owner[0]!r} and {path_str!r}"
-            )
-        if (not full) and prior is not None and prior[3] == d["hash"]:
-            conn.execute("UPDATE docs SET mtime=? WHERE id=?", (d["mtime_ns"], d["id"]))
-            unchanged += 1
-            continue
-        upsert_doc(conn, d)
-        changed_docs.append(d)
-    conn.commit()
-
-    known_ids = all_doc_ids(conn)
+    removed = len(removed_paths)
+    verified = divergent = 0
     now = int(time.time())
-    verified = 0
-    divergent = 0
-    for d in changed_docs:
-        # NOTE: this only re-derives edges for docs reparsed THIS pass. An
-        # edge whose target was removed/renamed, sourced from a doc that
-        # was NOT touched this pass, never gets a chance to self-heal here
-        # -- see the module docstring's "known carried-over bug" note.
-        conn.execute("DELETE FROM edges WHERE src = ?", (d["id"],))
-        for src, dst, kind in derive_edges_for_doc(d, known_ids):
-            div = upsert_edge(conn, src, dst, kind, known_ids, now)
-            verified += 1
-            divergent += div
-    conn.commit()
-
-    return {
-        "discovered": len(discovered), "removed": removed, "changed": len(changed_docs),
-        "unchanged": unchanged, "edges_verified": verified, "edges_divergent": divergent,
-    }
+    with conn:
+        if reset:
+            conn.execute("DELETE FROM edges")
+            conn.execute("DELETE FROM docs_fingerprint")
+            conn.execute("DELETE FROM docs")
+            conn.execute("DELETE FROM meta WHERE key='notes_dir'")
+            conn.execute("INSERT INTO meta(key,value) VALUES('notes_dir',?)",
+                         (_normalize_notes_dir(str(notes_dir)),))
+        else:
+            obsolete = {existing[p][1] for p in removed_paths}
+            obsolete.update(existing[d["path"]][1] for d in changed_docs
+                            if d["path"] in existing and existing[d["path"]][1] != d["id"])
+            for doc_id in obsolete:
+                conn.execute("DELETE FROM edges WHERE src=?", (doc_id,))
+                conn.execute("DELETE FROM docs_fingerprint WHERE id=?", (doc_id,))
+                conn.execute("DELETE FROM docs WHERE id=?", (doc_id,))
+        for doc_id, mtime, fp in unchanged_rows:
+            conn.execute("UPDATE docs SET mtime=? WHERE id=?", (mtime, doc_id))
+            conn.execute("INSERT OR REPLACE INTO docs_fingerprint VALUES(?,?)", (doc_id, fp))
+        for d in changed_docs:
+            upsert_doc(conn, d)
+            conn.execute("INSERT OR REPLACE INTO docs_fingerprint VALUES(?,?)",
+                         (d["id"], d["fingerprint"]))
+            conn.execute("DELETE FROM edges WHERE src=?", (d["id"],))
+            for src, dst, kind in derive_edges_for_doc(d, set(ids)):
+                upsert_edge(conn, src, dst, kind, set(ids), now)
+                verified += 1
+        # Recompute target existence for all surviving edges, even when only
+        # the target changed. No stale dangling-link flags across generations.
+        conn.execute("UPDATE edges SET divergence=CASE WHEN dst IN (SELECT id FROM docs) THEN 0 ELSE 1 END, "
+                     "last_verified=CASE WHEN dst IN (SELECT id FROM docs) THEN ? ELSE last_verified END", (now,))
+        divergent = conn.execute("SELECT count(*) FROM edges WHERE divergence=1").fetchone()[0]
+        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('notes_dir',?)",
+                     (_normalize_notes_dir(str(notes_dir)),))
+        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('safe_graph_schema','1')")
+    return {"discovered": len(discovered), "removed": removed, "changed": len(changed_docs),
+            "unchanged": len(unchanged_rows), "edges_verified": verified, "edges_divergent": divergent}
 
 
 # --------------------------------------------------------------------------
 # Query-side commands (no writer lock -- read the live DB only)
 # --------------------------------------------------------------------------
+def _require_generation(conn, notes_dir=None):
+    """Refuse legacy graphs without proof of bounded, contained ingestion."""
+    try:
+        marker = conn.execute("SELECT value FROM meta WHERE key='safe_graph_schema'").fetchone()
+        stored = conn.execute("SELECT value FROM meta WHERE key='notes_dir'").fetchone()
+    except sqlite3.Error as exc:
+        raise CorpusMismatch("legacy graph index -- run `recall index` first") from exc
+    if marker != ("1",) or not stored:
+        raise CorpusMismatch("legacy or missing safe graph index -- run `recall index` first")
+    if notes_dir is not None and stored[0] != _normalize_notes_dir(notes_dir):
+        raise CorpusMismatch("index belongs to a different corpus")
+    return stored[0]
+
+
+def safe_doc_ids(conn) -> set:
+    """Return only current, eligible source identities, never stale cached text."""
+    source = _require_generation(conn)
+    try:
+        root = safe_root(source)
+    except (OSError, ValueError):
+        return set()
+    ids = set()
+    for doc_id, path, fingerprint in conn.execute(
+        "SELECT d.id, d.path, f.fingerprint FROM docs d JOIN docs_fingerprint f ON d.id=f.id"
+    ):
+        try:
+            if json.dumps(note_fingerprint(Path(path), root)) == fingerprint:
+                ids.add(doc_id)
+        except (OSError, ValueError):
+            continue
+    return ids
+
+
 def find(conn, query: str, doc_type: Optional[str] = None, n: int = 8) -> List[Dict]:
-    sql = ("SELECT d.id, d.type, d.title, d.description, d.path "
-           "FROM docs_fts JOIN docs d ON d.rowid = docs_fts.rowid "
-           "WHERE docs_fts MATCH ?")
+    safe = safe_doc_ids(conn)
+    sql = ("SELECT d.id FROM docs_fts JOIN docs d ON d.rowid=docs_fts.rowid WHERE docs_fts MATCH ?")
     params: List = [query]
     if doc_type:
         sql += " AND d.type = ?"
         params.append(doc_type)
-    sql += " ORDER BY bm25(docs_fts, 8.0, 4.0, 1.0), d.mtime DESC LIMIT ?"
-    params.append(n)
-    rows = conn.execute(sql, params).fetchall()
-    return [{"id": r[0], "type": r[1], "title": r[2], "description": r[3], "path": r[4]} for r in rows]
+    sql += " ORDER BY bm25(docs_fts, 8.0, 4.0, 1.0), d.mtime DESC, d.id"
+    cap = max(1, min(n, 100))
+    out = []
+    for (doc_id,) in conn.execute(sql, params):
+        if doc_id not in safe:
+            continue
+        r = conn.execute("SELECT id,type,title,description,path FROM docs WHERE id=?", (doc_id,)).fetchone()
+        out.append({"id": r[0], "type": r[1], "title": r[2], "description": r[3], "path": r[4]})
+        if len(out) >= cap:
+            break
+    return out
 
 
 def list_docs(conn, doc_type: Optional[str] = None, limit: int = 100) -> List[Dict]:
-    sql = "SELECT id, type, title, description, path, mtime FROM docs"
+    safe = safe_doc_ids(conn)
+    sql = "SELECT id FROM docs"
     params: List = []
     if doc_type:
         sql += " WHERE type = ?"
         params.append(doc_type)
-    sql += " ORDER BY mtime DESC LIMIT ?"
-    params.append(limit)
-    rows = conn.execute(sql, params).fetchall()
-    return [
-        {"id": r[0], "type": r[1], "title": r[2], "description": r[3], "path": r[4], "mtime_ns": r[5]}
-        for r in rows
-    ]
+    sql += " ORDER BY mtime DESC,id"
+    cap = max(1, min(limit, 1000))
+    out = []
+    for (doc_id,) in conn.execute(sql, params):
+        if doc_id not in safe:
+            continue
+        r = conn.execute("SELECT id,type,title,description,path,mtime FROM docs WHERE id=?", (doc_id,)).fetchone()
+        out.append({"id": r[0], "type": r[1], "title": r[2], "description": r[3],
+                    "path": r[4], "mtime_ns": r[5]})
+        if len(out) >= cap:
+            break
+    return out
+
+
+def _neighbors(conn, doc_id, safe):
+    out = []
+    for dst, kind in conn.execute("SELECT dst,kind FROM edges WHERE src=? ORDER BY dst,kind LIMIT 100", (doc_id,)):
+        title = conn.execute("SELECT title FROM docs WHERE id=?", (dst,)).fetchone() if dst in safe else None
+        out.append({"dst": dst, "kind": kind, "target_title": title[0] if title else dst,
+                    "divergent": dst not in safe})
+    return out
 
 
 def node(conn, doc_id: str) -> Optional[Dict]:
-    row = conn.execute(
-        "SELECT id, type, title, description, path, mtime, body FROM docs WHERE id = ?", (doc_id,)
-    ).fetchone()
-    if not row:
+    safe = safe_doc_ids(conn)
+    if doc_id not in safe:
         return None
-    known_ids = all_doc_ids(conn)
-    now = int(time.time())
-    edge_rows = conn.execute("SELECT dst, kind FROM edges WHERE src = ?", (doc_id,)).fetchall()
-    edges = []
-    for dst, kind in edge_rows:
-        div = upsert_edge(conn, doc_id, dst, kind, known_ids, now)
-        conn.commit()
-        t = conn.execute("SELECT title FROM docs WHERE id=?", (dst,)).fetchone()
-        edges.append({"dst": dst, "kind": kind, "target_title": t[0] if t else dst, "divergent": bool(div)})
-    return {
-        "id": row[0], "type": row[1], "title": row[2], "description": row[3],
-        "path": row[4], "mtime_ns": row[5], "body": row[6], "edges": edges,
-    }
+    row = conn.execute(
+        "SELECT id,type,title,description,path,mtime,body FROM docs WHERE id=?", (doc_id,)
+    ).fetchone()
+    return {"id": row[0], "type": row[1], "title": row[2], "description": row[3],
+            "path": row[4], "mtime_ns": row[5], "body": row[6], "edges": _neighbors(conn, doc_id, safe)}
 
 
 def trace(conn, doc_id: str, depth: int = 2, kind: Optional[str] = None) -> List[Dict]:
-    depth = min(depth, 3)
-    base_kind = "AND edges.kind = ?" if kind else ""
-    recurse_kind = "AND e.kind = ?" if kind else ""
-    sql = f"""
-      WITH RECURSIVE tree(src, dst, kind, depth) AS (
-        SELECT src, dst, kind, 1 FROM edges WHERE src = ? {base_kind}
-        UNION ALL
-        SELECT e.src, e.dst, e.kind, tree.depth + 1
-        FROM edges e JOIN tree ON e.src = tree.dst
-        WHERE tree.depth < ? {recurse_kind}
-      )
-      SELECT src, dst, kind, depth FROM tree LIMIT 100
-    """
-    params = [doc_id, kind, depth, kind] if kind else [doc_id, depth]
-    rows = conn.execute(sql, params).fetchall()
-    known_ids = all_doc_ids(conn)
-    titles = {r[0]: r[1] for r in conn.execute("SELECT id, title FROM docs")}
+    from collections import deque
+    depth = max(1, min(depth, 3))
+    safe = safe_doc_ids(conn)
+    queue = deque([(doc_id, 1)])
+    visited = {doc_id}
     out = []
-    for src, dst, k, d in rows:
-        div = 0 if verify_target(dst, known_ids) else 1
-        out.append({
-            "src": src, "dst": dst, "kind": k, "depth": d,
-            "target_title": titles.get(dst, dst), "divergent": bool(div),
-        })
+    while queue and len(out) < 100:
+        src, level = queue.popleft()
+        if src not in safe:
+            continue
+        for neighbor in _neighbors(conn, src, safe):
+            if kind and neighbor["kind"] != kind:
+                continue
+            out.append({"src": src, **neighbor, "depth": level})
+            dst = neighbor["dst"]
+            if level < depth and dst in safe and dst not in visited:
+                queue.append((dst, level + 1))
+                visited.add(dst)
+            if len(out) >= 100:
+                break
     return out
 
 
 def verify(conn, limit: int = 50) -> Dict:
-    known_ids = all_doc_ids(conn)
+    known_ids = safe_doc_ids(conn)
     now = int(time.time())
     rows = conn.execute(
-        "SELECT src, dst, kind FROM edges ORDER BY divergence DESC, last_verified ASC LIMIT ?",
-        (limit,),
-    ).fetchall()
-    divergent = 0
+        "SELECT src,dst,kind FROM edges ORDER BY divergence DESC,last_verified ASC,src,dst,kind"
+    )
     divergent_edges = []
-    for src, dst, kind in rows:
-        div = upsert_edge(conn, src, dst, kind, known_ids, now)
-        divergent += div
-        if div:
-            divergent_edges.append({"src": src, "dst": dst, "kind": kind})
-    conn.commit()
-    return {"checked": len(rows), "divergent": divergent, "divergent_edges": divergent_edges}
+    checked = 0
+    with conn:
+        for src, dst, kind in rows:
+            if src not in known_ids:
+                continue
+            div = upsert_edge(conn, src, dst, kind, known_ids, now)
+            checked += 1
+            if div:
+                divergent_edges.append({"src": src, "dst": dst, "kind": kind})
+            if checked >= max(1, min(limit, 1000)):
+                break
+    return {"checked": checked, "divergent": len(divergent_edges), "divergent_edges": divergent_edges}
 
 
 def map_topic(conn, topic: str, n: int = 5) -> Dict:
-    """The shape of a topic: FTS5 hits plus each hit's 1-hop wikilink
-    neighbors, so a human sees not just "which docs match" but "what they
-    connect to". A single-directory corpus has no project concept to
-    materialize a card for, so this synthesizes the view at read time
-    instead of point-reading a precomputed one."""
     hits = find(conn, topic, n=n)
-    known_ids = all_doc_ids(conn)
-    now = int(time.time())
-    for h in hits:
-        edge_rows = conn.execute("SELECT dst, kind FROM edges WHERE src = ?", (h["id"],)).fetchall()
-        neighbors = []
-        for dst, kind in edge_rows:
-            div = upsert_edge(conn, h["id"], dst, kind, known_ids, now)
-            t = conn.execute("SELECT title FROM docs WHERE id=?", (dst,)).fetchone()
-            neighbors.append({"dst": dst, "kind": kind, "target_title": t[0] if t else dst, "divergent": bool(div)})
-        h["neighbors"] = neighbors
-    conn.commit()
-    return {"topic": topic, "hits": hits}
+    safe = safe_doc_ids(conn)
+    return {"topic": topic, "hits": [dict(hit, neighbors=_neighbors(conn, hit["id"], safe))
+                                     for hit in hits if hit["id"] in safe]}

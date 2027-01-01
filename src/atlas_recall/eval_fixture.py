@@ -21,7 +21,9 @@ file exists to avoid repeating.
 """
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List
+
+from .eval import Label
 
 # filename -> full markdown content (frontmatter + body). Kept as inline
 # strings rather than shipped as data files so there is nothing under
@@ -162,7 +164,7 @@ down before watering either way rather than going by a fixed schedule.
 # Deliberately mixes keyword-shaped queries (BM25's strength) with
 # paraphrase/semantic queries (dense's strength, when dense is enabled)
 # so a reader can see both retrievers' characteristic behavior.
-LABELS: List[Tuple[str, Optional[str]]] = [
+LABELS: List[Label] = [
     # keyword-shaped
     ("espresso grind size fine or coarse", "reference-espresso-grind-size"),
     ("sourdough starter feeding ratio", "reference-sourdough-starter-feeding"),
@@ -185,12 +187,14 @@ LABELS: List[Tuple[str, Optional[str]]] = [
     ("plan for the fruit tracking side project", "project-orchard-app-roadmap"),
     ("my houseplant's leaves are turning yellow and mushy", "reference-houseplant-watering-signs"),
     # negative controls -- nothing should clear the admission floor.
-    # Deliberately avoid contractions/possessives (BM25 tokenizes "what's"
-    # into "what" + "s", and "s" turns out to false-match every doc whose
-    # body happens to contain an unrelated possessive like "app's") and
-    # avoid short common words that show up incidentally in frontmatter --
-    # each query below uses only words absent from every note above.
+    # Mix easy negatives (no shared vocabulary) with hard negatives sharing
+    # plausible lexical cues. These expose false admits that disjoint words miss.
+    ("how does Orchard track harvests and database schema", ["project-orchard-app-roadmap", "project-orchard-app-database-schema"]),
     ("favorite jazz trumpet solo recordings", None),
     ("volcano eruption evacuation procedures", None),
     ("zzqx random token matching nothing in this corpus", None),
+    ("what is the best jazz chain for a trumpet?", None),
+    ("does my neighbor's cat like coffee shops", None),
+    ("can I renew my car registration?", None),
+    ("how can I charge my electric bike battery", None),
 ]

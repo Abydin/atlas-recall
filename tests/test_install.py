@@ -1,5 +1,6 @@
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -56,7 +57,7 @@ def test_install_mcp_creates_backup_of_existing_file(tmp_path):
     result = install.install("cursor", config_path=cfg_path)
 
     assert result["backup"] is not None
-    backup_path = tmp_path / result["backup"].rsplit("/", 1)[-1]
+    backup_path = Path(result["backup"])
     assert backup_path.exists()
     assert json.loads(backup_path.read_text()) == {"mcpServers": {}}
 
