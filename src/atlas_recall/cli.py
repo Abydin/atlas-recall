@@ -41,13 +41,13 @@ HOOK_BLOCK = """{
 
 
 def _legacy_meta_notes_dir(legacy_path: Path):
-    """Read notes_dir out of a legacy db's meta table without applying our
-    DDL or touching the file -- we may not own it. Returns the stamped
-    notes_dir, or None if the db predates corpus tracking (no meta table
-    or no row), or None on any read error (treated the same as "can't
-    verify")."""
+    """Inspect a private, fully checkpointed legacy database without DDL.
+
+    The migration caller holds its writer lock and refuses live sidecars;
+    immutable read-only SQLite consequently cannot create or modify them.
+    """
     try:
-        conn = sqlite3.connect(f"file:{legacy_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(legacy_path.absolute().as_uri() + "?mode=ro&immutable=1", uri=True)
         try:
             has_meta = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meta'"
@@ -63,63 +63,91 @@ def _legacy_meta_notes_dir(legacy_path: Path):
 
 
 def _migrate_legacy_db(legacy_path: Path, new_path: Path, notes_dir: str) -> bool:
-    """One-time migration off the old shared index path (every notes_dir,
-    every config, one db at chroma_dir's parent -- the bug this module
-    fixes). Claims the legacy db by moving it to `new_path` ONLY when it can
-    be verified to belong to `notes_dir`; otherwise leaves it exactly where
-    it was -- it may belong to a different corpus still reading it under
-    old code, or it may predate corpus tracking entirely and be
-    unverifiable. Never deletes anything. Returns True if it migrated."""
-    from . import knowledge
+    """Move only a verified private single-file index, never unsafe aliases.
 
-    target = knowledge._normalize_notes_dir(notes_dir)
-    stamped = _legacy_meta_notes_dir(legacy_path)
-
-    if stamped is None:
-        print(
-            f"index: found an existing index at {legacy_path} with no "
-            f"recorded notes_dir, so it can't be verified against "
-            f"{notes_dir!r}. Leaving it in place -- run `recall index` to "
-            f"build a fresh index for this notes_dir. If {legacy_path} was "
-            f"in fact built from this notes_dir, delete it afterward to "
-            f"reclaim the disk space once the new index looks right; "
-            f"otherwise it's safe to leave alone.",
-            file=sys.stderr,
-        )
-        return False
-
-    if knowledge._normalize_notes_dir(stamped) != target:
-        # Belongs to a different corpus. Not an error, not our problem --
-        # just don't touch it.
-        return False
-
-    new_path.parent.mkdir(parents=True, exist_ok=True)
-    for suffix in ("", "-wal", "-shm"):
-        src = Path(str(legacy_path) + suffix)
-        if src.exists():
-            src.rename(str(new_path) + suffix)
-    lock_src = Path(str(legacy_path) + ".lock")
-    if lock_src.exists():
+    Derived indexes can be rebuilt. A broad permission, unknown ownership,
+    link or active SQLite sidecar means leave the old files exactly alone.
+    """
+    from . import graph_storage, knowledge
+    legacy_lock = new_lock = None
+    try:
+        legacy_path, before = graph_storage.validate(
+            legacy_path, private_parent=False, require_db=True)
+        if any(os.path.lexists(str(legacy_path) + suffix) for suffix in graph_storage.SIDECARS):
+            raise graph_storage.UnsafeGraphStorage("legacy SQLite sidecars are present")
+        # Inspect only metadata first, without creating a lock in an
+        # unrelated or unverifiable legacy corpus. Recheck it after locking.
+        stamped = _legacy_meta_notes_dir(legacy_path)
+        if stamped is None or knowledge._normalize_notes_dir(stamped) != knowledge._normalize_notes_dir(notes_dir):
+            return False
+        legacy_lock = knowledge.acquire_writer_lock(legacy_path, timeout=0, private_parent=False)
+        new_lock = knowledge.acquire_writer_lock(new_path, timeout=0)
+        if os.path.lexists(new_path):
+            return False
+        if any(os.path.lexists(str(legacy_path) + suffix) for suffix in graph_storage.SIDECARS):
+            raise graph_storage.UnsafeGraphStorage("legacy SQLite sidecars appeared")
+        stamped = _legacy_meta_notes_dir(legacy_path)
+        if stamped is None or knowledge._normalize_notes_dir(stamped) != knowledge._normalize_notes_dir(notes_dir):
+            return False
+        _, current = graph_storage.validate(legacy_path, private_parent=False, require_db=True)
+        if (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_size) != (
+                current.st_dev, current.st_ino, current.st_mtime_ns, current.st_size):
+            raise graph_storage.UnsafeGraphStorage("legacy index changed during migration")
+        if any(os.path.lexists(str(legacy_path) + suffix) for suffix in graph_storage.SIDECARS):
+            raise graph_storage.UnsafeGraphStorage("legacy SQLite sidecars appeared")
+        # Same filesystem only; a no-overwrite link+unlink publication avoids
+        # clobbering a separately created destination. A private source is
+        # never chmodded, and its old lock is never unlinked.
+        os.link(legacy_path, new_path, follow_symlinks=False)
         try:
-            lock_src.unlink()
+            linked = new_path.lstat()
+            source_now = legacy_path.lstat()
+            if ((linked.st_dev, linked.st_ino) != (current.st_dev, current.st_ino)
+                    or (source_now.st_dev, source_now.st_ino) != (current.st_dev, current.st_ino)
+                    or linked.st_nlink != 2 or source_now.st_nlink != 2):
+                # Only this just-created destination can be removed safely;
+                # do not modify a changed source or any attacker alias.
+                new_path.unlink()
+                raise graph_storage.UnsafeGraphStorage("legacy identity changed while linking")
+            legacy_path.unlink()
         except OSError:
-            pass
-    print(f"index: migrated existing index from {legacy_path} to {new_path}", file=sys.stderr)
+            # Roll back only our own newly created alias.
+            if os.path.lexists(new_path) and os.path.lexists(legacy_path) and os.path.samestat(new_path.lstat(), legacy_path.lstat()):
+                new_path.unlink()
+            raise
+        graph_storage.validate(new_path, require_db=True)
+    except (OSError, ValueError, NotImplementedError, knowledge.WriterLockBusy) as exc:
+        print(f"index: legacy graph was not migrated ({type(exc).__name__}); "
+              "leaving it unchanged -- run `recall index` to rebuild privately.", file=sys.stderr)
+        return False
+    finally:
+        if new_lock is not None:
+            knowledge.release_writer_lock(new_lock)
+        if legacy_lock is not None:
+            knowledge.release_writer_lock(legacy_lock)
+    print(f"index: migrated existing private index from {legacy_path} to {new_path}", file=sys.stderr)
     return True
 
 
-def _db_path(cfg: Config, config_path: str = None) -> Path:
-    """Per-corpus index db path -- see config.default_corpus_dir(). Falls
-    back to migrating an index found at the old shared path (chroma_dir's
-    parent, the same for every notes_dir/config) the first time this corpus
-    is asked for, so upgrading users don't silently lose an index."""
+def _db_path(cfg: Config, config_path: str = None, migrate: bool = True) -> Path:
+    """Private graph directory, separate from the lexical and dense stores.
+
+    Older per-corpus or pre-isolation shared indexes are candidates for
+    migration only after the private-owner/single-link checks pass.
+    """
     config_path = config_path or resolve_config_path()
-    new_path = Path(default_corpus_dir(config_path, cfg.notes_dir)) / "recall.db"
-    if new_path.exists():
+    corpus_dir = Path(default_corpus_dir(config_path, cfg.notes_dir))
+    new_path = corpus_dir / "graph-v1" / "recall.db"
+    if os.path.lexists(new_path) or not migrate:
         return new_path
-    legacy_path = Path(os.path.expanduser(cfg.chroma_dir)).parent / "recall.db"
-    if legacy_path.exists() and legacy_path != new_path:
-        _migrate_legacy_db(legacy_path, new_path, cfg.notes_dir)
+    candidates = (corpus_dir / "recall.db",
+                  Path(os.path.expanduser(cfg.chroma_dir)).parent / "recall.db")
+    for legacy_path in candidates:
+        if os.path.lexists(legacy_path) and legacy_path != new_path:
+            if _migrate_legacy_db(legacy_path, new_path, cfg.notes_dir):
+                break
+            print("index: legacy graph left in place; rebuilding from current notes with `recall index`.",
+                  file=sys.stderr)
     return new_path
 
 
@@ -184,14 +212,28 @@ def cmd_index(args) -> int:
         print("index: another indexer is running, skipping", file=sys.stderr)
         return 0
     try:
-        if args.rebuild:
-            conn = knowledge.connect(db_path, fresh=True, notes_dir=cfg.notes_dir)
-        else:
-            conn = knowledge.connect(db_path, fresh=False, notes_dir=cfg.notes_dir)
-        stats = knowledge.run_index_pass(conn, Path(cfg.notes_dir), full=args.rebuild or args.full)
-        conn.close()
+        # Only explicit rebuild authorizes replacing an unreadable graph.
+        corrupt = args.rebuild and knowledge.graph_is_corrupt(db_path)
+        if not corrupt:
+            conn = None
+            try:
+                conn = knowledge.connect(db_path, notes_dir=None if args.rebuild else cfg.notes_dir)
+                stats = knowledge.run_index_pass(conn, Path(cfg.notes_dir),
+                                                 full=args.rebuild or args.full, reset=args.rebuild)
+            except sqlite3.DatabaseError as exc:
+                if not args.rebuild or not knowledge.is_corrupt_sqlite(exc):
+                    raise
+                corrupt = True
+            finally:
+                if conn is not None:
+                    conn.close()
+        if corrupt:
+            stats, backup = knowledge.recover_corrupt_graph(db_path, Path(cfg.notes_dir))
+            print(f"index: recovered corrupt graph; private previous copy: {backup}", file=sys.stderr)
     finally:
         knowledge.release_writer_lock(lock)
+    if stats.get("skipped_invalid_utf8"):
+        print(f"index: skipped {stats['skipped_invalid_utf8']} non-UTF8 note(s)", file=sys.stderr)
     print(
         "index: discovered=%(discovered)d changed=%(changed)d unchanged=%(unchanged)d "
         "removed=%(removed)d edges_verified=%(edges_verified)d "
@@ -226,11 +268,11 @@ def cmd_query(args) -> int:
     if not cfg.notes_dir:
         print("No notes_dir configured -- run `recall init <dir>` first.", file=sys.stderr)
         return 1
-    from .retrieval import format_pointer_block, top_pointers
+    from .retrieval import format_pointer_block, public_pointers, top_pointers
 
     pointers = top_pointers(" ".join(args.query), cfg)
     if args.json:
-        print(json.dumps(pointers, indent=2, default=str))
+        print(json.dumps(public_pointers(pointers), ensure_ascii=True))
     else:
         print(format_pointer_block(pointers) or "(nothing cleared the admission floor)")
     return 0
@@ -247,111 +289,199 @@ def cmd_find(args) -> int:
         print("No notes_dir configured -- run `recall init <dir>` first.", file=sys.stderr)
         return 1
     from . import knowledge
+    from .graph_output import bounded_rows, diagnostic, render_groups
+    from .retrieval import clamp_count
 
-    conn = knowledge.connect(_db_path(cfg), notes_dir=cfg.notes_dir)
-    try:
-        rows = knowledge.find(conn, " ".join(args.query), doc_type=args.type, n=args.n)
-    except Exception as e:  # noqa: BLE001
-        print(f"find: query error: {e}", file=sys.stderr)
+    count = clamp_count(args.n, 50)
+    query = " ".join(args.query)
+    if len(query) > 4096:
+        print("find: query exceeds limit", file=sys.stderr)
         return 2
+    conn = None
+    try:
+        if count:
+            conn = knowledge.connect(_db_path(cfg, migrate=False), notes_dir=cfg.notes_dir, read_only=True)
+            rows = knowledge.find(conn, query, doc_type=args.type, n=count)
+        else:
+            rows = []
+    except Exception:
+        print("find: invalid or unavailable graph search; run recall index if needed", file=sys.stderr)
+        return 2
+    finally:
+        if conn is not None:
+            conn.close()
+    payload = bounded_rows("results", rows)
     if args.json:
-        print(json.dumps(rows, indent=2))
+        # Retain the array contract; document truncation on stderr and
+        # per-record truncation flags in JSON rather than breaking parsers.
+        print(json.dumps(payload["results"], ensure_ascii=True))
+        notice = diagnostic(payload)
+        if notice:
+            print(notice, file=sys.stderr)
     elif not rows:
         print("(no results)")
     else:
-        for r in rows:
-            print(f"{r['id']} | {r['type']} | {r['title']} | {r['description']} | {r['path']}")
+        groups = [f"{r['id']} | {r['type']} | {r['title']} | {r['description']} | {r['path']}"
+                  for r in payload["results"]]
+        print(render_groups(groups, payload["selected_count"], truncated=payload["truncated"]))
     return 0 if rows else 1
 
 
 def cmd_node(args) -> int:
     cfg = load_config()
     from . import knowledge
+    from .graph_output import bounded_node, node_text
+    from .retrieval import MAX_PATH_BYTES
 
-    conn = knowledge.connect(_db_path(cfg), notes_dir=cfg.notes_dir)
-    n = knowledge.node(conn, args.id)
-    conn.commit()
-    if not n:
-        print(f"node: not found: {args.id}", file=sys.stderr)
-        return 1
-    print(f"id: {n['id']}")
-    print(f"type: {n['type']}")
-    print(f"title: {n['title']}")
-    if n["description"]:
-        print(f"description: {n['description']}")
-    print(f"path: {n['path']}\n")
-    print(n["body"])
-    if not args.no_edges:
-        print("\n-- 1-hop edges --")
-        for e in n["edges"]:
-            line = f"  {e['kind']} -> {e['target_title']} [{e['dst']}]"
-            if e["divergent"]:
-                line += " [DIVERGENT: target missing]"
-            print(line)
+    if len(args.id.encode("utf-8")) > MAX_PATH_BYTES:
+        print("node: note identity exceeds limit", file=sys.stderr)
+        return 2
+    conn = None
+    full_body = None
+    try:
+        conn = knowledge.connect(_db_path(cfg, migrate=False), notes_dir=cfg.notes_dir, read_only=True)
+        n = knowledge.node(conn, args.id)
+        if n is None:
+            print("node: not found or stale", file=sys.stderr)
+            return 1
+        if args.full:
+            # Explicit human escape hatch: re-read the safe source note,
+            # verify it matches the index revision, and only then print.
+            from .corpus import read_note_text, safe_root
+            row = conn.execute("SELECT hash FROM docs WHERE id=?", (n["id"],)).fetchone()
+            raw, _, digest = read_note_text(Path(n["path"]), safe_root(cfg.notes_dir))
+            if row is None or digest != row[0]:
+                print("node: note changed; run recall index", file=sys.stderr)
+                return 2
+            _, full_body = knowledge.parse_frontmatter(raw)
+    except Exception:
+        print("node: unavailable; run recall index if needed", file=sys.stderr)
+        return 2
+    finally:
+        if conn is not None:
+            conn.close()
+    if args.no_edges:
+        n = {key: value for key, value in n.items() if key != "edges"}
+    if args.full:
+        # Metadata/edges remain bounded even on the human-only full path.
+        n["body"] = ""
+    payload = bounded_node(n)
+    if "error" in payload:
+        print(payload["error"], file=sys.stderr)
+        return 2
+    print(node_text(payload))
+    if full_body is not None:
+        print("\n-- full source body --\n" + full_body)
     return 0
 
 
 def cmd_trace(args) -> int:
     cfg = load_config()
     from . import knowledge
+    from .graph_output import bounded_rows, render_groups
+    from .retrieval import MAX_PATH_BYTES, clamp_count
 
-    conn = knowledge.connect(_db_path(cfg), notes_dir=cfg.notes_dir)
-    root = conn.execute("SELECT id FROM docs WHERE id = ?", (args.id,)).fetchone()
-    if not root:
-        print(f"trace: not found: {args.id}", file=sys.stderr)
-        return 1
-    rows = knowledge.trace(conn, args.id, depth=args.depth, kind=args.kind)
-    print(args.id)
-    for r in rows:
+    if len(args.id.encode("utf-8")) > MAX_PATH_BYTES:
+        print("trace: note identity exceeds limit", file=sys.stderr)
+        return 2
+    conn = None
+    try:
+        conn = knowledge.connect(_db_path(cfg, migrate=False), notes_dir=cfg.notes_dir, read_only=True)
+        if args.id not in knowledge.safe_doc_ids(conn):
+            print("trace: not found or stale", file=sys.stderr)
+            return 1
+        depth = clamp_count(args.depth, 3)
+        rows = knowledge.trace(conn, args.id, depth=depth, kind=args.kind) if depth else []
+    except Exception:
+        print("trace: graph unavailable", file=sys.stderr)
+        return 2
+    finally:
+        if conn is not None:
+            conn.close()
+    payload = bounded_rows("edges", rows)
+    groups = []
+    for r in payload["edges"]:
         indent = "  " * r["depth"]
         line = f"{indent}{r['src']} -[{r['kind']}]-> {r['target_title']}"
         if r["divergent"]:
             line += " [DIVERGENT: target missing]"
-        print(line)
+        groups.append(line)
+    print(render_groups(groups, payload["selected_count"], prefix=args.id,
+                        truncated=payload["truncated"], label="edges"))
     return 0
 
 
 def cmd_map(args) -> int:
     cfg = load_config()
     from . import knowledge
+    from .graph_output import bounded_rows, map_group, render_groups
+    from .retrieval import MAX_FIELD_BYTES, bounded_text, clamp_count
 
-    conn = knowledge.connect(_db_path(cfg), notes_dir=cfg.notes_dir)
-    result = knowledge.map_topic(conn, " ".join(args.topic), n=args.n)
+    topic = " ".join(args.topic)
+    if len(topic) > 4096:
+        print("map: topic exceeds limit", file=sys.stderr)
+        return 2
+    count = clamp_count(args.n, 20)
+    conn = None
+    try:
+        if count:
+            conn = knowledge.connect(_db_path(cfg, migrate=False), notes_dir=cfg.notes_dir, read_only=True)
+            result = knowledge.map_topic(conn, topic, n=count)
+        else:
+            result = {"hits": []}
+    except Exception:
+        print("map: graph topic unavailable", file=sys.stderr)
+        return 2
+    finally:
+        if conn is not None:
+            conn.close()
     if not result["hits"]:
-        print(f"map: no notes matched {result['topic']!r}", file=sys.stderr)
+        print("map: no notes matched", file=sys.stderr)
         return 1
-    print(f"# {result['topic']}\n")
-    for h in result["hits"]:
-        print(f"## {h['title']}  [{h['id']}]")
-        if h["description"]:
-            print(h["description"])
-        for nb in h["neighbors"]:
-            line = f"  -{nb['kind']}-> {nb['target_title']}"
-            if nb["divergent"]:
-                line += " [DIVERGENT]"
-            print(line)
-        print()
+    payload = bounded_rows("hits", result["hits"])
+    print(render_groups([map_group(hit) for hit in payload["hits"]],
+                        payload["selected_count"], prefix=f"# {bounded_text(topic, MAX_FIELD_BYTES)}\n",
+                        truncated=payload["truncated"], label="notes"))
     return 0
 
 
 def cmd_verify(args) -> int:
     cfg = load_config()
     from . import knowledge
+    from .graph_output import bounded_rows, render_groups
+    from .retrieval import clamp_count
 
-    db_path = _db_path(cfg)
+    limit = clamp_count(args.limit, 100)
+    if not limit:
+        print("verify: checked=0 divergent=0")
+        return 0
+    db_path = _db_path(cfg, migrate=False)
     try:
         lock = knowledge.acquire_writer_lock(db_path)
     except knowledge.WriterLockBusy:
         print("verify: another indexer is running, skipping", file=sys.stderr)
-        return 0
+        return 2
+    except Exception:
+        print("verify: graph unavailable", file=sys.stderr)
+        return 2
+    conn = None
     try:
+        check = knowledge.connect(db_path, notes_dir=cfg.notes_dir, read_only=True)
+        check.close()
         conn = knowledge.connect(db_path, notes_dir=cfg.notes_dir)
-        result = knowledge.verify(conn, limit=args.limit)
+        result = knowledge.verify(conn, limit=limit)
+    except Exception:
+        print("verify: graph unavailable; run recall index", file=sys.stderr)
+        return 2
     finally:
+        if conn is not None:
+            conn.close()
         knowledge.release_writer_lock(lock)
-    print(f"verify: checked={result['checked']} divergent={result['divergent']}")
-    for e in result["divergent_edges"]:
-        print(f"  DIVERGENT: {e['src']} -[{e['kind']}]-> {e['dst']}")
+    payload = bounded_rows("divergent_edges", result["divergent_edges"])
+    groups = [f"  DIVERGENT: {e['src']} -[{e['kind']}]-> {e['dst']}" for e in payload["divergent_edges"]]
+    print(render_groups(groups, payload["selected_count"],
+                        prefix=f"verify: checked={result['checked']} divergent={result['divergent']}",
+                        truncated=payload["truncated"], label="divergent edges"))
     return 0
 
 
@@ -387,7 +517,7 @@ def cmd_warm(args) -> int:
 
 def cmd_eval(args) -> int:
     """Fourth verb on the retrieval subsystem (query/hook/index/eval): a
-    measurement harness over retrieval.py's own scoring, not a new
+    measurement harness over the actual query/render path, not a new
     subsystem. With no --labels, runs the built-in synthetic fixture
     corpus so the command works immediately after install, and never
     touches the user's configured notes_dir. With --labels, runs against
@@ -402,10 +532,13 @@ def cmd_eval(args) -> int:
             return 1
         with open(args.labels, encoding="utf-8") as fh:
             raw_labels = json.load(fh)
-        labels = [(item["query"], item.get("expected")) for item in raw_labels]
+        labels = eval_mod.parse_labels(raw_labels)
         result = eval_mod.run_eval(cfg, labels, k=args.k)
-        print(eval_mod.format_report(result, k=args.k, source=cfg.notes_dir))
-        return 0
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(eval_mod.format_report(result, k=args.k, source=cfg.notes_dir))
+        return 2 if result["missing"] or result["ambiguous"] else 0
 
     import tempfile
 
@@ -418,11 +551,14 @@ def cmd_eval(args) -> int:
         file=sys.stderr,
     )
     with tempfile.TemporaryDirectory() as tmp:
-        notes_dir = eval_mod.materialize_fixture(tmp, NOTES)
+        notes_dir = eval_mod.materialize_fixture(os.path.join(tmp, "notes"), NOTES)
         cfg = Config(notes_dir=notes_dir, dense_enabled=False)
-        result = eval_mod.run_eval(cfg, LABELS, k=args.k)
-        print(eval_mod.format_report(result, k=args.k, source="built-in fixture corpus"))
-    return 0
+        result = eval_mod.run_eval(cfg, LABELS, k=args.k, cache_parent=tmp)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(eval_mod.format_report(result, k=args.k, source="built-in fixture corpus"))
+    return 2 if result["missing"] or result["ambiguous"] else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -477,6 +613,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("node", help="a note plus its 1-hop edges")
     sp.add_argument("id")
     sp.add_argument("--no-edges", action="store_true")
+    sp.add_argument("--full", action="store_true", help="explicit human-only full source body; default is a bounded excerpt")
     sp.set_defaults(func=cmd_node)
 
     sp = sub.add_parser("trace", help="follow links from a note")
@@ -510,11 +647,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp.add_argument(
         "--labels",
-        help="JSON file of [{\"query\": ..., \"expected\": name_or_null}, ...] pairs, "
+        help="JSON file of [{\"query\": ..., \"expected\": name_or_keys_or_null}, ...] pairs, "
              "evaluated against your configured notes_dir; omit to run the built-in "
              "synthetic fixture instead",
     )
     sp.add_argument("-k", type=int, default=3)
+    sp.add_argument("--json", action="store_true", help="emit machine-readable metrics")
     sp.set_defaults(func=cmd_eval)
 
     return p

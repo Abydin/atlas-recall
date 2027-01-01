@@ -1,7 +1,7 @@
 import json
 
 from atlas_recall.distill import distill, clean_slug, find_duplicates
-from atlas_recall.apply import apply_ops
+from atlas_recall.apply import apply_ops, _visible
 
 
 def test_clean_slug_strips_markdown_cruft():
@@ -211,8 +211,8 @@ def test_apply_describe_prints_resolved_destination(cfg, tmp_path, capsys):
     ]
     apply_ops(ops, cfg, auto_confirm=lambda op: False)
     out = capsys.readouterr().out
-    assert str(tmp_path / "notes" / "new-note.md") in out
-    assert str(tmp_path / "notes" / "rule-descale-weekly.md") in out
+    assert _visible(str(tmp_path / "notes" / "new-note.md")) in out
+    assert _visible(str(tmp_path / "notes" / "rule-descale-weekly.md")) in out
     assert "/tmp/ignored.md" not in out
 
 
@@ -255,3 +255,63 @@ def test_apply_drops_unknown_frontmatter_keys(cfg, tmp_path):
     text = (tmp_path / "notes" / "new-note.md").read_text(encoding="utf-8")
     assert "not_a_real_key" not in text
     assert "should not appear" not in text
+
+
+def test_dense_dedup_rejects_foreign_stale_invalid_and_superseded_hits(cfg, monkeypatch):
+    from pathlib import Path
+    from atlas_recall import corpus, dense
+
+    Path(cfg.notes_dir, "obsolete.md").write_text(
+        "---\nname: obsolete\nsuperseded-by: other\n---\nobsolete", encoding="utf-8")
+    docs = corpus.load_corpus(cfg.notes_dir)
+    by_key = {d["key"]: d for d in docs}
+    valid = by_key["rule-descale-weekly"]
+    obsolete = by_key["obsolete"]
+    approved_hit = {"key": valid["key"], "content_sha256": valid["content_sha256"],
+                    "name": "foreign title", "path": "/outside/secret.md", "distance": 0.1}
+    invalid_hits = [
+        {**approved_hit, "key": "foreign"},
+        {**approved_hit, "content_sha256": ""},
+        {**approved_hit, "content_sha256": "stale"},
+        {**approved_hit, "distance": float("nan")},
+        {**approved_hit, "distance": float("inf")},
+        {**approved_hit, "distance": True},
+        {**approved_hit, "distance": -0.2},
+        {**approved_hit, "distance": 1.2},
+        {**approved_hit, "key": obsolete["key"], "content_sha256": obsolete["content_sha256"]},
+    ]
+    cfg.dense_enabled = True
+    monkeypatch.setattr(dense, "ollama_reachable", lambda: True)
+
+    def fake_query(*args, **kwargs):
+        assert kwargs["strict_index"] is True
+        return invalid_hits + [approved_hit]
+
+    monkeypatch.setattr(dense, "query_dense", fake_query)
+    result = find_duplicates("descale", cfg, docs=docs)
+    assert len(result) == 1
+    assert result[0]["name"] == valid["name"]
+    assert result[0]["path"] == valid["path"]
+    assert result[0]["distance"] == 0.1
+
+    monkeypatch.setattr(dense, "query_dense", lambda *args, **kwargs: invalid_hits)
+    fallback = find_duplicates("descale", cfg, docs=docs)
+    assert fallback and fallback[0]["name"] == valid["name"]
+    assert fallback[0]["distance"] is None
+
+
+def test_dense_dedup_drops_note_deleted_after_corpus_snapshot(cfg, monkeypatch):
+    from pathlib import Path
+    from atlas_recall import corpus, dense
+
+    docs = corpus.load_corpus(cfg.notes_dir)
+    deleted = next(d for d in docs if d["key"] == "rule-descale-weekly")
+    Path(deleted["path"]).unlink()
+    cfg.dense_enabled = True
+    monkeypatch.setattr(dense, "ollama_reachable", lambda: True)
+    monkeypatch.setattr(dense, "query_dense", lambda *args, **kwargs: [
+        {"key": deleted["key"], "content_sha256": deleted["content_sha256"], "distance": 0.1,
+         "path": deleted["path"], "name": deleted["name"]}
+    ])
+    result = find_duplicates("descale", cfg, docs=docs)
+    assert all(item["path"] != deleted["path"] for item in result)

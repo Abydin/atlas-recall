@@ -52,18 +52,19 @@ def _backup(path: Path) -> Optional[Path]:
     (returns None) if `path` doesn't exist yet -- nothing to back up."""
     if not path.exists():
         return None
-    backup_path = path.with_name(f"{path.name}.bak-{_now_stamp()}")
-    shutil.copy2(path, backup_path)
+    from .files import atomic_write_bytes
+    import secrets
+    backup_path = path.with_name(f"{path.name}.bak-{_now_stamp()}-{secrets.token_hex(4)}")
+    if path.is_symlink():
+        raise ValueError("refusing symlinked client configuration")
+    atomic_write_bytes(backup_path, path.read_bytes(), new_only=True, private=True)
     return backup_path
 
 
 def _atomic_write_json(path: Path, data: Dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2)
-        fh.write("\n")
-    os.replace(tmp, path)
+    from .files import atomic_write_bytes
+    atomic_write_bytes(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
 
 
 def _load_json_or_raise(path: Path) -> Dict:
@@ -71,6 +72,8 @@ def _load_json_or_raise(path: Path) -> Dict:
     empty. Raises ValueError -- never silently discards -- on malformed
     JSON, naming the path, so a caller refuses to write rather than
     clobber a broken file that might still have content worth keeping."""
+    if path.is_symlink():
+        raise ValueError("refusing symlinked client configuration")
     if not path.exists():
         return {}
     text = path.read_text(encoding="utf-8")
@@ -384,10 +387,13 @@ def _dispatch(
             path = config_path or spec["path_fn"]()
         except ValueError as e:
             return {"success": False, "client": client, "error": str(e)}
-        if spec["kind"] == "hook":
-            result = hook_fn(path, dry_run)
-        else:
-            result = mcp_fn(path, dry_run, require_existing_parent=spec.get("require_existing_parent", False))
+        try:
+            if spec["kind"] == "hook":
+                result = hook_fn(path, dry_run)
+            else:
+                result = mcp_fn(path, dry_run, require_existing_parent=spec.get("require_existing_parent", False))
+        except (OSError, ValueError, TypeError) as exc:
+            return {"success": False, "client": client, "path": str(path), "error": str(exc)}
     result["client"] = client
     return result
 

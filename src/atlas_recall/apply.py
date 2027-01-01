@@ -1,178 +1,220 @@
-"""
-The human-approval half of propose-only curation.
+"""Human-reviewed, atomic note curation.
 
-`distill.py` never writes a file. This module is the ONLY place in the
-package that does, and it never writes without an explicit yes for that
-specific op -- there is no batch "approve all" here on purpose. Read each
-op, show the diff, ask.
-
-Every write is resolved against notes_dir before it happens, never taken
-on faith from an op's fields: `apply_ops` also runs standalone against a
-JSON file (`recall distill-apply proposed.json`), so an op here may never
-have passed through `distill.py`'s own `clean_slug`/corpus-matching at
-all -- it could be hand-edited or come from an untrusted source. ADD and
-UPDATE destinations are both re-derived and validated here, not trusted
-from the op.
+The exact resolved destination, complete diff and approved revision are fixed
+before asking for approval. An UPDATE is never chosen by similarity or an
+untrusted path; a changed target is rejected rather than overwritten.
 """
 from __future__ import annotations
 
+import difflib
+import hashlib
+import json
 import os
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Dict, List
 
 from .config import Config
-from .corpus import load_corpus
-from .distill import clean_slug
+from .corpus import MAX_NOTE_BYTES, load_corpus, read_note_text, safe_root
+from .distill import VALID_TYPES, clean_slug, match_update_target
+from .files import atomic_write_bytes
 
-# Extra frontmatter keys an op is allowed to carry through to the written
-# note, beyond the always-written name/description/priority. Whitelisted,
-# not blanket passthrough: `distill-apply` may run against a hand-authored
-# ops file that never went through distill.py's own field validation, so an
-# unrecognized key must be dropped rather than trusted onto disk verbatim.
-# `supersedes`/`derived_from` are the two keys knowledge.py's edge deriver
-# reads (see knowledge.py's derive_edges_for_doc) -- without this, a
-# hand-authored op naming either was silently discarded on write and never
-# became a graph edge.
 PASSTHROUGH_FRONTMATTER_KEYS = ("supersedes", "derived_from")
 
 
-def _passthrough_frontmatter_lines(op: Dict) -> str:
-    lines = []
+def _one_line(value, field, *, required=False):
+    if not isinstance(value, str) or (required and not value.strip()):
+        raise ValueError(f"invalid {field}")
+    if any(ord(char) < 32 or 127 <= ord(char) < 160 for char in value):
+        raise ValueError(f"control character in {field}")
+    return value
+
+
+def _scalar(value: str) -> str:
+    # Plain text for common names/descriptions, quote syntax-sensitive values.
+    if not value or value != value.strip() or value[0] in '#:{}[]!&*|>@`"\'%-?' or ":" in value or "#" in value:
+        return json.dumps(value, ensure_ascii=False)
+    return value
+
+
+def _validate(op):
+    if not isinstance(op, dict) or op.get("op") not in ("ADD", "UPDATE"):
+        raise ValueError("unknown operation")
+    name = _one_line(op.get("name"), "name", required=True)
+    description = _one_line(op.get("description", ""), "description")
+    if op.get("type") not in VALID_TYPES:
+        raise ValueError("invalid note type")
+    body = op.get("body")
+    if not isinstance(body, str) or not body.strip():
+        raise ValueError("empty or invalid body")
+    if any((ord(c) < 32 and c not in "\n\r\t") or 127 <= ord(c) < 160 for c in body):
+        raise ValueError("control character in body")
+    if len(body.encode("utf-8")) > MAX_NOTE_BYTES:
+        raise ValueError("body exceeds size limit")
+    extras = {}
     for key in PASSTHROUGH_FRONTMATTER_KEYS:
-        value = op.get(key)
-        if isinstance(value, str) and value.strip() and "\n" not in value:
-            lines.append(f"{key}: {value.strip()}\n")
-    return "".join(lines)
+        if key in op:
+            extras[key] = _one_line(op[key], key, required=True)
+    return name, description, body, extras
 
 
-def _resolve_within_notes_dir(cfg: Config, path: str) -> str:
-    """Refuse `path` unless it resolves (real, symlink-following) inside
-    `cfg.notes_dir`. Raises ValueError on escape."""
-    notes_real = os.path.realpath(os.path.expanduser(cfg.notes_dir))
-    path_real = os.path.realpath(path)
-    if os.path.commonpath([notes_real, path_real]) != notes_real:
-        raise ValueError(f"refusing to write outside notes_dir: {path!r}")
-    return path
+def _dest_for_add(root: Path, name: str):
+    if clean_slug(name) != name:
+        raise ValueError(f"unsafe note name: {name!r}")
+    dest = root / f"{name}.md"
+    if os.path.lexists(dest):
+        raise ValueError(f"refusing to overwrite existing note: {dest}")
+    return dest
 
 
-def _dest_in_notes_dir(cfg: Config, stem: str) -> str:
-    """Resolve `<notes_dir>/<stem>.md` for a NEW note name, refusing
-    anything that isn't already a clean slug (traversal, absolute paths,
-    and anything clean_slug would have to sanitize are all rejected
-    outright rather than silently rewritten) -- plus the realpath/
-    commonpath check as defense in depth against a symlinked notes_dir."""
-    if clean_slug(stem) != stem:
-        raise ValueError(f"unsafe note name: {stem!r}")
-    path = os.path.join(os.path.expanduser(cfg.notes_dir), f"{stem}.md")
-    path = _resolve_within_notes_dir(cfg, path)
-    # ADD must never be an implicit overwrite. In particular, ops supplied to
-    # `distill-apply` may be hand-authored and therefore have bypassed the
-    # advisory duplicate detection in distill.py.
-    if os.path.lexists(path):
-        raise ValueError(f"refusing to overwrite existing note: {path}")
-    return path
-
-
-def _resolve_update_target(cfg: Config, op: Dict) -> Tuple[Dict, str]:
-    """Re-resolve an UPDATE's target BY NAME against the live corpus --
-    `op['matched_memory']['path']` is never trusted, it could be forged.
-    Raises ValueError if the named target no longer exists in the corpus,
-    or if the corpus's own path for it somehow escapes notes_dir."""
-    name = op["matched_memory"]["name"]
+def _resolve_update_target(cfg: Config, op: Dict):
+    target = op.get("matched_memory")
+    if not isinstance(target, dict):
+        raise ValueError("UPDATE requires a matched memory")
     docs = load_corpus(cfg.notes_dir)
-    target = next((d for d in docs if d["name"] == name), None)
-    if target is None:
-        raise ValueError(f"update target no longer exists in the corpus: {name!r}")
-    dest = _resolve_within_notes_dir(cfg, target["path"])
-    return target, dest
-
-
-def _write_add(dest: str, op: Dict) -> str:
-    content = (
-        f"---\nname: {op['name']}\ndescription: {op['description']}\n"
-        f"priority: normal\n{_passthrough_frontmatter_lines(op)}---\n\n{op['body']}\n"
-    )
-    # Exclusive creation closes the check-then-write race with the preflight
-    # check in _dest_in_notes_dir.
-    with open(dest, "x", encoding="utf-8") as fh:
-        fh.write(content)
-    return dest
-
-
-def _write_update(dest: str, target: Dict, op: Dict) -> str:
-    # Carry the target's real priority forward -- never downgrade a
-    # hard-rule/high note to normal just because it went through UPDATE.
-    priority = target.get("priority", "normal")
-    content = (
-        f"---\nname: {op['name']}\ndescription: {op['description']}\n"
-        f"priority: {priority}\n{_passthrough_frontmatter_lines(op)}---\n\n{op['body']}\n"
-    )
-    with open(dest, "w", encoding="utf-8") as fh:
-        fh.write(content)
-    return dest
-
-
-def _describe(op: Dict, dest: str) -> str:
-    lines = [f"{op['op']} {op['name']!r} (type={op['type']})"]
-    if op.get("description"):
-        lines.append(f"  description: {op['description']}")
-    if op["op"] == "UPDATE":
-        lines.append(f"  target: {dest}")
+    key, name = target.get("key"), target.get("name")
+    # New proposals pin an explicit structured key and its source digest.
+    # A legacy name-only proposal was authored against a display name, not
+    # a file key. Require that display name to still exist, and reject any
+    # distinct key collision; never substitute a file merely because its
+    # key now matches the vanished name.
+    if key is None:
+        matches = {d["key"]: d for d in docs
+                   if d["name"] == name or d["key"] == name}
+        note = next(iter(matches.values())) if len(matches) == 1 else None
+        if note is not None and note["name"] != name:
+            note = None
     else:
-        lines.append(f"  destination: {dest}")
-    if op["op"] != "UPDATE" and op.get("matched_memory"):
-        lines.append(f"  advisory near-duplicate: {op['matched_memory']['name']!r} "
-                      f"({op['matched_memory']['path']})")
-    for key in PASSTHROUGH_FRONTMATTER_KEYS:
-        value = op.get(key)
-        if isinstance(value, str) and value.strip() and "\n" not in value:
-            lines.append(f"  {key}: {value.strip()}")
-    body_preview = op["body"].strip().splitlines()[0][:100] if op["body"].strip() else ""
-    lines.append(f"  body: {body_preview}{'...' if len(op['body'].strip()) > 100 else ''}")
-    return "\n".join(lines)
+        note = match_update_target(key, docs, key_only=True)
+    if note is None or (key is not None and name and note["name"] != name):
+        raise ValueError(f"update target missing or ambiguous: {key or name!r}")
+    expected = target.get("content_sha256")
+    if expected is not None and expected != note["content_sha256"]:
+        raise ValueError("update target changed since proposal")
+    # matched_memory.path is advisory only, never a destination.
+    return note
+
+
+def _split_header(raw):
+    lines = raw.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return []
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    return lines[1:end] if end is not None else []
+
+
+def _render_note(op, name, description, body, extras, target=None, old=""):
+    fields = {"name": target["name"] if target else name,
+              "description": description, "type": op["type"], **extras}
+    if target is None:
+        fields["priority"] = "normal"
+    elif "priority" not in target["metadata"]:
+        fields["priority"] = target["priority"]
+    # Preserve unknown frontmatter and existing priority/provenance on UPDATE.
+    # Do not rename the target graph ID implicitly just because a candidate
+    # was given a different display name.
+    untouched = []
+    skipping = False
+    for line in _split_header(old):
+        if line and not line.startswith((" ", "\t")):
+            key = line.partition(":")[0].strip()
+            skipping = key in fields and ":" in line
+        if not skipping:
+            untouched.append(line)
+    header = [f"{key}: {_scalar(value)}" for key, value in fields.items()]
+    result = "---\n" + "\n".join([*header, *untouched]) + "\n---\n\n" + body.rstrip("\n") + "\n"
+    if len(result.encode("utf-8")) > MAX_NOTE_BYTES:
+        raise ValueError("note exceeds size limit")
+    return result
+
+
+def _visible(text, *, allow_lf=True):
+    """Render potentially untrusted text without ambiguous escape spellings."""
+    # Escape the escape character itself. Fixed-width Unicode escapes avoid
+    # collisions even for non-BMP controls followed by a hex digit. LF is a
+    # layout delimiter only; actual tabs and CR are explicitly visible.
+    pieces = []
+    for c in text:
+        if c == "\\":
+            pieces.append("\\\\")
+        elif (c == "\n" and allow_lf) or c.isprintable():
+            pieces.append(c)
+        elif ord(c) <= 0xFFFF:
+            pieces.append(f"\\u{ord(c):04x}")
+        else:
+            pieces.append(f"\\U{ord(c):08x}")
+    return "".join(pieces)
+
+
+def _lf_lines(text):
+    # Only LF delimits a source line. Unicode separators, CR and other
+    # control characters must remain part of the data shown in the review.
+    parts = text.split("\n")
+    return [p + "\n" for p in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+
+
+def _describe(op, dest, old, new):
+    before_sha = hashlib.sha256(old.encode("utf-8")).hexdigest()
+    after_sha = hashlib.sha256(new.encode("utf-8")).hexdigest()
+    before, after = _lf_lines(old), _lf_lines(new)
+    diff_parts = []
+    for line in difflib.unified_diff(
+        before, after, fromfile="current (absent for ADD)", tofile="proposed",
+        n=max(len(before), len(after)),
+    ):
+        diff_parts.append(_visible(line))
+        if not line.endswith("\n"):
+            # A source line never starts with this bare marker: diff data has
+            # a leading space, + or -. It records the exact absent LF.
+            diff_parts.append("\n\\ No newline at end of note\n")
+    lines = [f"{op['op']} {op['name']!r} (type={op['type']})",
+             f"  target: {dest}", f"  before SHA-256: {before_sha}",
+             f"  proposed SHA-256: {after_sha}"]
+    return ("\n".join(_visible(line, allow_lf=False) for line in lines) +
+            "\n  review: literal backslashes are doubled; controls are Unicode-escaped.\n" +
+            ("".join(diff_parts) or "(no text changes)"))
 
 
 def apply_ops(ops: List[Dict], cfg: Config, auto_confirm=None) -> Dict:
-    """Walk each proposed op, print it, ask for approval, write only on
-    yes. `auto_confirm` is a callable(op) -> bool for non-interactive use
-    (tests, scripting); interactive stdin y/n otherwise. Returns a summary
-    dict. NEVER applies anything the caller didn't explicitly approve.
-
-    Destination resolution (and its ValueError on an unsafe name/target)
-    happens before the prompt is shown, on purpose: the human approving
-    needs to see where it actually writes, not the name the op claims.
-
-    One op's destination being unsafe/colliding must never abort the rest
-    of the batch: earlier ops may already have written, and later ops in
-    the same batch are otherwise-independent. So a ValueError here marks
-    just that op as an error and moves on to the next one, rather than
-    propagating out of the loop."""
+    """Review one exact operation at a time and atomically publish only approved bytes."""
     applied, skipped, errors = [], [], []
     for op in ops:
-        target_doc: Optional[Dict] = None
+        label = op.get("name", "<invalid>") if isinstance(op, dict) else "<invalid>"
         try:
-            if op["op"] == "ADD":
-                dest = _dest_in_notes_dir(cfg, op["name"])
+            root = safe_root(cfg.notes_dir)
+            name, description, body, extras = _validate(op)
+            target = None
+            old, expected = "", None
+            is_add = op["op"] == "ADD"
+            if is_add:
+                dest = _dest_for_add(root, name)
             else:
-                target_doc, dest = _resolve_update_target(cfg, op)
-        except ValueError as exc:
-            print(f"{op['op']} {op['name']!r}\n  -> error: {exc}\n")
-            errors.append({"name": op["name"], "error": str(exc)})
-            continue
-
-        print(_describe(op, dest))
-        if auto_confirm is not None:
-            ok = auto_confirm(op)
-        else:
-            ans = input("Apply this op? [y/N] ").strip().lower()
-            ok = ans == "y"
-        if not ok:
-            print("  -> skipped\n")
-            skipped.append(op["name"])
-            continue
-        if op["op"] == "ADD":
-            path = _write_add(dest, op)
-        else:
-            path = _write_update(dest, target_doc, op)
-        print(f"  -> wrote {path}\n")
-        applied.append(op["name"])
+                target = _resolve_update_target(cfg, op)
+                dest = Path(target["path"])
+                old, expected, digest = read_note_text(dest, root, normalize_newlines=False)
+                if digest != target["content_sha256"]:
+                    raise ValueError("update target changed before review")
+            new = _render_note(op, name, description, body, extras, target,
+                               old.replace("\r\n", "\n").replace("\r", "\n"))
+            print(_describe(op, dest, old, new))
+            if auto_confirm is not None:
+                ok = auto_confirm(op)
+            else:
+                ok = input("Apply this exact reviewed revision? [y/N] ").strip().lower() == "y"
+            if not ok:
+                print("  -> skipped\n")
+                skipped.append(name)
+                continue
+            # Re-read the exact old bytes after human review; do not re-resolve
+            # display names, use an unseen revision, or follow a swapped link.
+            if not is_add:
+                _, post_review, digest = read_note_text(dest, root)
+                if post_review != expected or digest != target["content_sha256"]:
+                    raise ValueError("update target changed since review")
+            atomic_write_bytes(dest, new.encode("utf-8"), expected=expected, new_only=is_add, root=root)
+            applied.append(name)
+            print(_visible(f"  -> wrote {dest}", allow_lf=False) + "\n")
+        except (OSError, ValueError, TypeError, UnicodeError, EOFError, KeyError) as exc:
+            print(_visible(f"{label!r}", allow_lf=False) + "\n  -> error: " +
+                  _visible(str(exc), allow_lf=False) + "\n")
+            errors.append({"name": label, "error": str(exc)})
     return {"applied": applied, "skipped": skipped, "errors": errors}
