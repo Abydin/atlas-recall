@@ -184,7 +184,7 @@ flowchart LR
   notes["Markdown source notes"] --> cache["Local incremental term-postings cache"]
   cache --> lexical["BM25 + lexical evidence"]
   notes -. explicit optional build .-> dense["Chroma + local Ollama"]
-  dense -. verified current note + distance .-> fusion["Rank fusion"]
+  dense -. verified full generation + distance .-> fusion["Rank fusion"]
   lexical --> fusion
   fusion --> gate["Recency + admission floor"]
   gate --> rank["Priority tiebreak"]
@@ -194,9 +194,12 @@ flowchart LR
   graph --> search["find / node / map / trace / verify"]
 ```
 
-The default retriever uses Unicode-aware tokenization, BM25 lexical
-ranking with positive IDF, and a separate evidence gate for multi-term
-queries. A first-ranked document with only an incidental word overlap is
+The default retriever uses Unicode-aware tokenization (NFKC normalization
+and case folding, preserving combining marks attached to base characters;
+unspaced CJK runs use overlapping bigrams of base-plus-mark clusters),
+BM25 lexical ranking with positive IDF, and a separate evidence gate for multi-term
+queries. This is lexical support for non-ASCII text, not a language model
+or a guarantee of multilingual semantic understanding. A first-ranked document with only an incidental word overlap is
 not automatically relevant. A small recency multiplier and priority
 tiebreak rank admitted matches; high priority cannot turn a rejected
 match into an admitted one.
@@ -218,6 +221,12 @@ scans the corpus metadata, refreshes changed eligible files, removes
 missing or unsafe ones, and rereads selected source notes to validate
 their current identity and content. Unchanged bodies need not be
 reindexed each query; the metadata scan is still O(number of files).
+On Windows, file creation time is not a reliable change counter, so every
+eligible note is read and its exact source bytes hashed before its existing
+postings are reused. The digest preserves byte-level differences such as
+CRLF even though text parsing normalizes line endings. Unchanged
+notes are not retokenized, but the Windows freshness scan is O(total
+source bytes), not metadata-only.
 If the cache is unavailable, corrupt or busy, retrieval falls back to
 safe direct reading.
 
@@ -225,7 +234,7 @@ The cache is separate from the full-text/graph index. It is created
 automatically when you query; no background service is required.
 Derived files live under `~/.atlas-recall/corpora/<corpus-key>/`,
 scoped by config path and notes directory. The lexical cache uses
-`lexical-v1/index.sqlite3` and the independent full-text/graph database
+`lexical-v2/index.sqlite3` and the independent full-text/graph database
 uses `graph-v1/recall.db`. Optional semantic storage is normally
 scoped the same way unless you explicitly set a custom Chroma location.
 
@@ -240,12 +249,16 @@ recall query "how did I decide what to do about this recurring problem"
 ```
 
 The dense path is off by default; it uses a local Ollama endpoint and
-a local Chroma collection. The index records each note's path key and
-content digest, and stale hits are ignored. Rebuild with
-`recall index --dense` after relevant source changes or a compatible
-embedding-model/index upgrade. If the optional service is unavailable,
-retrieval may be lexical-only; it never needs a paid API to work in its
-default mode.
+a local Chroma collection. A dense generation binds the configured
+corpus and embedding model to every eligible source note's path key and
+exact content digest. The complete generation and index row identities
+are verified before a semantic query and checked again after it.
+A missing, incomplete, legacy or stale generation is rejected as a
+whole, not treated as valid merely because some returned hits are current.
+Rebuild with `recall index --dense` after any eligible source/model/index
+change, and wait for its successful completion. When validation or the
+optional service fails, automatic retrieval can fall back to lexical-only;
+the default mode never needs a paid API.
 
 ## Data and context boundaries
 
@@ -255,7 +268,10 @@ most 1 MiB each. Hidden files/directories, `MEMORY.md`, `INDEX.md`,
 `_archive`, `.snapshots`, symlinked descendants, hard-linked or special
 files, oversized files, and dataless placeholders are excluded. Files
 that cannot be decoded or safely read are not included in live
-retrieval. The user may deliberately select a symlink as the root; it is
+retrieval. Invalid UTF-8 is also skipped during graph indexing, with
+a skipped-note diagnostic; any prior row for that malformed note is
+removed. Other graph source I/O errors can abort the transaction instead
+of publishing a partially refreshed generation. The user may deliberately select a symlink as the root; it is
 resolved as the configured corpus boundary. On macOS, `recall warm`
 is an explicit materialization tool for evicted notes, not part of
 normal query activity.
@@ -294,8 +310,9 @@ mechanism; the host remains responsible for permissions and approvals.
 whether links resolve. Normal incremental refresh now recomputes target
 existence for surviving edges and publishes a generation as a
 transaction. Query-side graph commands refuse legacy unsafe generations
-and exclude stale source identities; refresh after changing, deleting or
-renaming notes.
+and exclude stale source identities; on Windows, both graph refresh and
+record reuse verify source-byte hashes rather than relying on creation
+time. Refresh after changing, deleting or renaming notes.
 
 The graph ID is a note's frontmatter `name` or filename stem, and must
 be unique throughout the corpus. Automatic retrieval uses a path-relative
@@ -364,7 +381,11 @@ recall distill-apply "$demo/proposed.json"
 ```
 
 Review the exact target, old and proposed SHA-256 digests, and complete
-diff. Type `y` only for an exact reviewed revision; the default is no.
+diff. The review preserves byte-level distinctions such as CRLF and an
+absent final newline; literal backslashes are doubled and nonprintable
+characters (including tabs, carriage returns and Unicode controls) are
+shown as fixed-width Unicode escapes, rather than interpreted by the
+terminal. Type `y` only for an exact reviewed revision; the default is no.
 There is no batch-approval command. An ADD must not overwrite an existing
 file. For a typical UPDATE proposal include an explicit `updates` field
 with a unique name or a path-qualified note key. The proposal binds the
@@ -440,9 +461,14 @@ explicit `null` for a negative control:
 Use path-relative keys without `.md`, for example `projects/roadmap`;
 unique legacy display names are also accepted. Missing and ambiguous
 labels are flagged and excluded from quality metrics; fix them before
-comparing runs. A dense-only baseline uses current verified raw top-k
-distance hits only when the optional index/service is available. No
-historical dense-cutoff headline is reproduced by this harness.
+comparing runs. A dense-only baseline is scored only after the complete
+index generation is verified against every eligible source note and the
+configured corpus/model. It is revalidated during queries and again after evaluation;
+added, changed or deleted notes, incomplete index rows, legacy metadata,
+and source/index changes during the run invalidate the entire comparison
+(N/A), even if the returned top hits appear fresh. Rebuild with
+`recall index --dense` and repeat the run on a stable corpus when this
+occurs. No historical dense-cutoff headline is reproduced by this harness.
 
 ## Configuration, upgrades and limitations
 
@@ -461,7 +487,8 @@ format; these rules are not enabled by default.
 When moving from an older release to this development code, keep your
 Markdown sources/configuration backed up, run `recall index --rebuild`
 to rebuild the derived graph, and, if you use semantic retrieval,
-`recall index --dense` to build fresh path-key/revision metadata.
+`recall index --dense` to build a fresh, complete generation manifest
+for the configured corpus/model and note revisions.
 Older graph generations without bounded-ingestion metadata are not
 served. A legacy per-corpus or older shared graph is migrated only when
 it is a private, owner-controlled, singly linked regular file with no
@@ -470,15 +497,25 @@ or mismatched legacy files are left in place; the new graph is built
 from the current notes instead.
 
 New graph directories/files use private owner-only mode 0700/0600 on
-POSIX. An unsafe existing `graph-v1` path, parent, database, linked
-file or sidecar is refused unchanged, even on `--rebuild`. If you hit
-this refusal, inspect the configured location and choose a separate
-private owner-controlled config/corpus for a fresh derived graph;
-do not force access to the rejected file. Windows reparse/link guards
-are present, but native ACL enforcement was not exercised in this
-candidate; keep storage in an OS-protected user-private directory.
+POSIX. If SQLite identifies a corrupt but otherwise private and safe
+database, an explicit `recall index --rebuild` under the writer lock
+stages and integrity-checks a complete sibling database, retains an
+independent private backup of the previous exact bytes
+(`recall.db.corrupt-*.bak`), and atomically replaces the checked database
+only when the replacement is ready. No corrupt recovery is attempted
+when database sidecars exist; preserve the database and sidecars
+together and investigate rather than deleting them.
 
-The lexical cache builds automatically. Prefer a separate derived
+An unsafe existing `graph-v1` path, parent, database, linked file or
+sidecar is refused unchanged, even on `--rebuild`. If you hit this
+refusal, inspect the configured location and choose a separate private
+owner-controlled config/corpus for a fresh derived graph; do not force
+access to the rejected file. Windows reparse/link guards are present,
+but native ACL enforcement was not exercised in this candidate; keep
+storage in an OS-protected user-private directory.
+
+The lexical cache builds automatically using its new v2 namespace;
+the old v1 derived cache is not reused. Prefer a separate derived
 location for testing candidate code; do not point multiple corpora at
 the same custom Chroma directory/collection.
 

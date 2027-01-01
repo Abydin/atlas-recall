@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import graph_storage
+from . import corpus, graph_storage
 
 from .corpus import (
     WIKILINK_RE, wikilinks, read_frontmatter, safe_root,
@@ -280,6 +280,67 @@ def connect(db_path: Path, fresh: bool = False, notes_dir: str = None,
     return conn
 
 
+def is_corrupt_sqlite(exc: sqlite3.DatabaseError) -> bool:
+    """Recognize corruption only, not I/O, lock or quota failures."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return (int(code) & 0xff) in (11, 26)  # SQLITE_CORRUPT, SQLITE_NOTADB
+    return str(exc).lower() in ("database disk image is malformed", "file is not a database")
+
+
+def graph_is_corrupt(db_path: Path) -> bool:
+    """Read-only integrity probe; called only for explicit --rebuild."""
+    db_path, before = graph_storage.validate(db_path)
+    if before is None or before.st_size == 0:
+        return False
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
+        return conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]
+    except sqlite3.DatabaseError as exc:
+        if is_corrupt_sqlite(exc):
+            return True
+        raise
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def recover_corrupt_graph(db_path: Path, notes_dir: Path):
+    """Rebuild an explicitly requested private corrupt graph under writer lock.
+
+    Stage and check a separate complete database, preserve exact previous bytes
+    privately, then atomically swap. Never replace a database with live
+    sidecars or an unsafe path.
+    """
+    import tempfile
+
+    db_path, old = graph_storage.validate(db_path, require_db=True)
+    graph_storage.no_sidecars(db_path)
+    fd, staged_name = tempfile.mkstemp(prefix=".recall-rebuild-", suffix=".db", dir=db_path.parent)
+    staged = Path(staged_name)
+    staged_id = os.fstat(fd)
+    os.close(fd)
+    try:
+        conn = connect(staged, notes_dir=str(notes_dir))
+        try:
+            stats = run_index_pass(conn, notes_dir, full=True)
+            if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise CorpusMismatch("fresh staged graph failed integrity verification")
+            _require_generation(conn, str(notes_dir))
+            if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] != 0:
+                raise CorpusMismatch("fresh staged graph checkpoint was busy")
+            if conn.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                raise CorpusMismatch("fresh staged graph could not close WAL mode")
+        finally:
+            conn.close()
+        graph_storage.no_sidecars(staged)
+        backup = graph_storage.backup_and_replace_corrupt_graph(db_path, staged, old)
+        return stats, backup
+    finally:
+        graph_storage.clean_stage(staged, staged_id)
+
+
 def all_doc_ids(conn) -> set:
     return {r[0] for r in conn.execute("SELECT id FROM docs")}
 
@@ -353,6 +414,8 @@ def run_index_pass(conn, notes_dir: Path, full: bool = True, reset: bool = False
     discovered_paths = {str(f) for f in discovered}
     removed_paths = set(existing) - discovered_paths
     changed_docs, unchanged_rows = [], []
+    skipped_invalid_utf8 = 0
+    verify_content = corpus.requires_content_verification()
     ids = {}
     for path in discovered:
         path_str = str(path)
@@ -360,11 +423,20 @@ def run_index_pass(conn, notes_dir: Path, full: bool = True, reset: bool = False
         # Any read error aborts this generation rather than silently mixing
         # prior rows with new rows. Intentionally filtered paths are removed.
         fingerprint = json.dumps(note_fingerprint(path, root))
-        if not full and prior is not None and prior[4] == fingerprint:
+        if not full and not verify_content and prior is not None and prior[4] == fingerprint:
             doc_id = prior[1]
             unchanged_rows.append((doc_id, prior[2], fingerprint))
         else:
-            d = parse_doc(path, root)
+            try:
+                d = parse_doc(path, root)
+            except UnicodeDecodeError:
+                # Invalid Markdown is not a readable note. Remove any stale
+                # row for it, without letting one malformed file disable the
+                # whole graph. Other I/O errors still abort this generation.
+                skipped_invalid_utf8 += 1
+                if prior is not None:
+                    removed_paths.add(path_str)
+                continue
             doc_id = d["id"]
             if not full and prior is not None and prior[1] == doc_id and prior[3] == d["hash"]:
                 unchanged_rows.append((doc_id, d["mtime_ns"], d["fingerprint"]))
@@ -413,7 +485,8 @@ def run_index_pass(conn, notes_dir: Path, full: bool = True, reset: bool = False
                      (_normalize_notes_dir(str(notes_dir)),))
         conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('safe_graph_schema','1')")
     return {"discovered": len(discovered), "removed": removed, "changed": len(changed_docs),
-            "unchanged": len(unchanged_rows), "edges_verified": verified, "edges_divergent": divergent}
+            "unchanged": len(unchanged_rows), "edges_verified": verified, "edges_divergent": divergent,
+            "skipped_invalid_utf8": skipped_invalid_utf8}
 
 
 # --------------------------------------------------------------------------
@@ -441,13 +514,20 @@ def safe_doc_ids(conn) -> set:
     except (OSError, ValueError):
         return set()
     ids = set()
-    for doc_id, path, fingerprint in conn.execute(
-        "SELECT d.id, d.path, f.fingerprint FROM docs d JOIN docs_fingerprint f ON d.id=f.id"
+    verify_content = corpus.requires_content_verification()
+    for doc_id, path, fingerprint, content_hash in conn.execute(
+        "SELECT d.id, d.path, f.fingerprint, d.hash FROM docs d JOIN docs_fingerprint f ON d.id=f.id"
     ):
         try:
-            if json.dumps(note_fingerprint(Path(path), root)) == fingerprint:
-                ids.add(doc_id)
-        except (OSError, ValueError):
+            path = Path(path)
+            if json.dumps(note_fingerprint(path, root)) != fingerprint:
+                continue
+            if verify_content:
+                _text, actual_fp, digest = read_note_text(path, root)
+                if json.dumps(actual_fp) != fingerprint or digest != content_hash:
+                    continue
+            ids.add(doc_id)
+        except (OSError, ValueError, UnicodeError):
             continue
     return ids
 
@@ -493,11 +573,17 @@ def list_docs(conn, doc_type: Optional[str] = None, limit: int = 100) -> List[Di
     return out
 
 
-def _neighbors(conn, doc_id, safe):
+def _neighbors(conn, doc_id, safe, kind=None):
     out = []
-    for dst, kind in conn.execute("SELECT dst,kind FROM edges WHERE src=? ORDER BY dst,kind LIMIT 100", (doc_id,)):
+    sql = "SELECT dst,kind FROM edges WHERE src=?"
+    params = [doc_id]
+    if kind is not None:
+        sql += " AND kind=?"
+        params.append(kind)
+    sql += " ORDER BY dst,kind LIMIT 100"
+    for dst, edge_kind in conn.execute(sql, params):
         title = conn.execute("SELECT title FROM docs WHERE id=?", (dst,)).fetchone() if dst in safe else None
-        out.append({"dst": dst, "kind": kind, "target_title": title[0] if title else dst,
+        out.append({"dst": dst, "kind": edge_kind, "target_title": title[0] if title else dst,
                     "divergent": dst not in safe})
     return out
 
@@ -524,9 +610,7 @@ def trace(conn, doc_id: str, depth: int = 2, kind: Optional[str] = None) -> List
         src, level = queue.popleft()
         if src not in safe:
             continue
-        for neighbor in _neighbors(conn, src, safe):
-            if kind and neighbor["kind"] != kind:
-                continue
+        for neighbor in _neighbors(conn, src, safe, kind=kind):
             out.append({"src": src, **neighbor, "depth": level})
             dst = neighbor["dst"]
             if level < depth and dst in safe and dst not in visited:
@@ -540,22 +624,29 @@ def trace(conn, doc_id: str, depth: int = 2, kind: Optional[str] = None) -> List
 def verify(conn, limit: int = 50) -> Dict:
     known_ids = safe_doc_ids(conn)
     now = int(time.time())
+    cap = max(1, min(limit, 1000))
+    # Materialize a bounded batch before modifying its sort-index columns.
+    # Updating last_verified/divergence during a scan of idx_edges_verify
+    # can move a row ahead of the active cursor and visit it twice.
     rows = conn.execute(
         "SELECT src,dst,kind FROM edges ORDER BY divergence DESC,last_verified ASC,src,dst,kind"
     )
-    divergent_edges = []
-    checked = 0
-    with conn:
+    batch = []
+    try:
         for src, dst, kind in rows:
-            if src not in known_ids:
-                continue
-            div = upsert_edge(conn, src, dst, kind, known_ids, now)
-            checked += 1
-            if div:
+            if src in known_ids:
+                batch.append((src, dst, kind))
+                if len(batch) >= cap:
+                    break
+    finally:
+        rows.close()
+    divergent_edges = []
+    with conn:
+        for src, dst, kind in batch:
+            if upsert_edge(conn, src, dst, kind, known_ids, now):
                 divergent_edges.append({"src": src, "dst": dst, "kind": kind})
-            if checked >= max(1, min(limit, 1000)):
-                break
-    return {"checked": checked, "divergent": len(divergent_edges), "divergent_edges": divergent_edges}
+    return {"checked": len(batch), "divergent": len(divergent_edges),
+            "divergent_edges": divergent_edges}
 
 
 def map_topic(conn, topic: str, n: int = 5) -> Dict:

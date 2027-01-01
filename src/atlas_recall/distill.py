@@ -144,15 +144,27 @@ def find_duplicates(query: str, cfg: Config, docs: Optional[List[Dict]] = None, 
     return out
 
 
+def match_update_target(identifier: str, docs: List[Dict], *, key_only: bool = False) -> Optional[Dict]:
+    """Resolve a stable key or an unambiguous bare key/display name.
+
+    A path-qualified key (or an explicit matched_memory.key on an existing
+    proposal) is resolved as a key only. Otherwise a bare identifier must
+    name exactly one destination across BOTH namespaces; a note whose
+    name equals its own key is just one destination.
+    """
+    if not isinstance(identifier, str) or not identifier:
+        return None
+    key_only = key_only or "/" in identifier
+    matches = {d["key"]: d for d in docs
+               if d["key"] == identifier or (not key_only and d["name"] == identifier)}
+    return next(iter(matches.values())) if len(matches) == 1 else None
+
+
 def resolve_update_target(updates_name: str, cfg: Config, docs: List[Dict]) -> Optional[Dict]:
     """Resolve an explicit exact name or path-relative key; reject ambiguity."""
-    key_matches = [d for d in docs if d["key"] == updates_name]
-    name_matches = [d for d in docs if d["name"] == updates_name]
-    # A path-qualified retrieval key explicitly disambiguates a duplicate name.
-    matches = key_matches if "/" in updates_name and key_matches else name_matches or key_matches
-    if len(matches) != 1:
+    note = match_update_target(updates_name, docs)
+    if note is None:
         return None
-    note = matches[0]
     return {"key": note["key"], "name": note["name"], "path": note["path"],
             "description": note["description"], "priority": note["priority"],
             "content_sha256": note["content_sha256"]}
@@ -203,7 +215,7 @@ def distill(candidates: List[Dict], cfg: Config, verbose: bool = False) -> List[
             if target is None:
                 label = raw_name or description or f"#{i}"
                 print(f"[distill] SKIP {label!r}: updates target {updates_name!r} not "
-                      f"found -- never silently falls back to ADD", file=sys.stderr)
+                      f"found or ambiguous -- never silently falls back to ADD", file=sys.stderr)
                 continue
             op_kind = "UPDATE"
             matched_memory = target

@@ -8,7 +8,7 @@ from atlas_recall.retrieval import top_pointers
 
 
 def test_incremental_cache_reads_only_changed_and_selected(tmp_path, monkeypatch):
-    from atlas_recall import corpus
+    from atlas_recall import corpus, lexical_cache
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     notes = tmp_path / "notes"
@@ -19,17 +19,23 @@ def test_incremental_cache_reads_only_changed_and_selected(tmp_path, monkeypatch
     target.write_text("needle unique", encoding="utf-8")
     cfg = Config(notes_dir=str(notes))
     original = corpus.read_note
-    with patch("atlas_recall.corpus.read_note", wraps=original) as reader:
+    with (patch("atlas_recall.corpus.read_note", wraps=original) as reader,
+          patch("atlas_recall.lexical_cache.tokenize", wraps=lexical_cache.tokenize) as tokenizer):
         assert [p["key"] for p in top_pointers("needle unique", cfg)] == ["target"]
         cold_calls = reader.call_count
         assert cold_calls >= 51
+        assert tokenizer.call_count == 51
         reader.reset_mock()
+        tokenizer.reset_mock()
         assert [p["key"] for p in top_pointers("needle unique", cfg)] == ["target"]
-        assert reader.call_count == 1
+        assert reader.call_count == (52 if corpus.requires_content_verification() else 1)
+        assert tokenizer.call_count == 0
         (notes / "note-2.md").write_text("one changed source", encoding="utf-8")
         reader.reset_mock()
+        tokenizer.reset_mock()
         assert [p["key"] for p in top_pointers("needle unique", cfg)] == ["target"]
-        assert reader.call_count == 2
+        assert reader.call_count == (52 if corpus.requires_content_verification() else 2)
+        assert tokenizer.call_count == 1
         target.write_text("brandnew subject", encoding="utf-8")
         assert not top_pointers("needle unique", cfg)
         assert [p["key"] for p in top_pointers("brandnew subject", cfg)] == ["target"]

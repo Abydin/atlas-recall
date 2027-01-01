@@ -48,6 +48,9 @@ def test_crlf_text_is_normalized_but_digest_is_of_actual_bytes(tmp_path):
     text, fingerprint, digest = corpus.read_note_text(path, root)
     assert text == "---\nname: note\n---\n\nfirst\nsecond\n"
     assert digest == sha256(raw).hexdigest() and fingerprint[-1] == len(raw)
+    exact_text, exact_fingerprint, exact_digest = corpus.read_note_text(path, root, normalize_newlines=False)
+    assert exact_text.encode("utf-8") == raw
+    assert exact_fingerprint == fingerprint and exact_digest == digest
     assert corpus.read_note(path, root)["body"] == "first\nsecond"
 
 

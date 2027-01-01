@@ -11,8 +11,8 @@ import unicodedata
 from collections import Counter, defaultdict
 from typing import Dict, List
 
-_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
-_CJK_RE = re.compile(r"([\u3400-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f\u3040-\u30ff]+)")
+_ASCII_TOKEN = re.compile(r"[a-z0-9]+")
+_CJK_CHAR = re.compile(r"[\u3400-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f\u3040-\u30ff]")
 STOPWORDS = frozenset("""
 a an the this that these those is are was were be been being
 i you he she it we they me him her us them my your his its our their
@@ -33,20 +33,44 @@ MAX_QUERY_TERMS = 64
 
 
 def tokenize(text: str) -> List[str]:
-    normalized = unicodedata.normalize("NFKC", text).casefold()
+    # Unicode regex word boundaries exclude combining marks (e.g. Hindi
+    # माँ and मैं collapsed to the same म). Preserve marks attached to
+    # an alphanumeric base, and normalize canonically equivalent spellings.
+    normalized = unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", text).casefold())
+    if normalized.isascii():
+        return [term for term in _ASCII_TOKEN.findall(normalized) if term not in STOPWORDS]
     tokens = []
-    for part in _CJK_RE.split(normalized):
-        if not part:
-            continue
-        if _CJK_RE.fullmatch(part):
-            # Unsegmented CJK strings: overlapping bigrams support exact
-            # phrase matches without a language model or dictionary.
-            tokens.extend([part] if len(part) == 1 else
-                          [part[i:i + 2] for i in range(len(part) - 1)])
-            continue
-        for term in _TOKEN_RE.findall(part):
+    clusters = []
+    cjk = False
+
+    def flush():
+        if not clusters:
+            return
+        if cjk:
+            # Segment unspaced CJK runs into overlapping bigrams of
+            # base+mark clusters, not individual code points.
+            tokens.extend(clusters if len(clusters) == 1 else
+                          [clusters[i] + clusters[i + 1] for i in range(len(clusters) - 1)])
+        else:
+            term = "".join(clusters)
             if term not in STOPWORDS:
                 tokens.append(term)
+        clusters.clear()
+
+    for char in normalized:
+        if unicodedata.category(char).startswith("M"):
+            if clusters:
+                clusters[-1] += char
+            continue
+        if not char.isalnum():
+            flush()
+            continue
+        next_cjk = bool(_CJK_CHAR.fullmatch(char))
+        if clusters and next_cjk != cjk:
+            flush()
+        cjk = next_cjk
+        clusters.append(char)
+    flush()
     return tokens
 
 

@@ -1,7 +1,7 @@
 import json
 
 from atlas_recall.distill import distill, clean_slug, find_duplicates
-from atlas_recall.apply import apply_ops
+from atlas_recall.apply import apply_ops, _visible
 
 
 def test_clean_slug_strips_markdown_cruft():
@@ -211,8 +211,8 @@ def test_apply_describe_prints_resolved_destination(cfg, tmp_path, capsys):
     ]
     apply_ops(ops, cfg, auto_confirm=lambda op: False)
     out = capsys.readouterr().out
-    assert str(tmp_path / "notes" / "new-note.md") in out
-    assert str(tmp_path / "notes" / "rule-descale-weekly.md") in out
+    assert _visible(str(tmp_path / "notes" / "new-note.md")) in out
+    assert _visible(str(tmp_path / "notes" / "rule-descale-weekly.md")) in out
     assert "/tmp/ignored.md" not in out
 
 

@@ -83,6 +83,17 @@ def _path_note_stat(path: Path, root: Path):
     return result
 
 
+def requires_content_verification() -> bool:
+    """Windows path ctime is creation time, not a reliable revision token.
+
+    A same-size in-place edit can preserve mtime without changing path
+    ctime or file identity on NTFS. Derived indexes must verify current
+    bytes before reusing records on Windows. POSIX retains the metadata
+    fast path; selected note bodies still pass the existing safe reader.
+    """
+    return os.name == "nt"
+
+
 def note_fingerprint(path: Path, root: Path) -> Fingerprint:
     """Metadata only, never trigger file hydration. Raise for unsafe paths."""
     return _verify_stat(_path_note_stat(path, root))
@@ -159,7 +170,7 @@ def _open_note(path: Path, root: Path) -> int:
     return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0))
 
 
-def read_note_text(path: Path, root: Path) -> Tuple[str, Fingerprint, str]:
+def read_note_text(path: Path, root: Path, *, normalize_newlines: bool = True) -> Tuple[str, Fingerprint, str]:
     """Return decoded note, stable identity and SHA-256 of actual bytes."""
     path_stat = _path_note_stat(path, root)
     before = _verify_stat(path_stat)
@@ -179,7 +190,9 @@ def read_note_text(path: Path, root: Path) -> Tuple[str, Fingerprint, str]:
         raise ValueError("note changed while reading")
     # Restore the universal-newline behavior of the original text reader.
     # The digest still covers the exact bytes, including CRLF.
-    text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    text = data.decode("utf-8")
+    if normalize_newlines:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
     return text, before, hashlib.sha256(data).hexdigest()
 
 

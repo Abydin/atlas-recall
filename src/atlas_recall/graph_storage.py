@@ -135,3 +135,114 @@ def open_private(path: Path):
         os.close(fd)
         raise
     return fd
+
+
+def no_sidecars(db_path: Path) -> None:
+    """Never replace a generation with active or orphaned SQLite sidecars."""
+    for suffix in SIDECARS:
+        path = Path(str(db_path) + suffix)
+        if os.path.lexists(path):
+            raise UnsafeGraphStorage(
+                f"SQLite sidecar exists: {path}; stop graph clients and preserve "
+                "the database and sidecars together before retrying a rebuild"
+            )
+
+
+def _revision(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _fsync_dir(path: Path):
+    if os.name == "posix":
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def backup_and_replace_corrupt_graph(db_path: Path, staged: Path, expected):
+    """Make a private independent backup and atomically replace the checked inode.
+
+    Caller holds the real graph's writer lock and has closed the staged DB.
+    A complete backup is retained if publication fails. Existing aliases
+    and sidecars are refused; no existing path is chmodded.
+    """
+    import hashlib
+    import tempfile
+
+    db_path, before = validate(db_path, require_db=True)
+    staged, staged_before = validate(staged, require_db=True)
+    if staged.parent != db_path.parent or staged == db_path:
+        _refuse(staged, "replacement must be a distinct private sibling")
+    if _revision(before) != _revision(expected):
+        _refuse(db_path, "graph changed before recovery")
+    no_sidecars(db_path)
+    no_sidecars(staged)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    old_fd = os.open(db_path, flags)
+    completed = False
+    backup = backup_inode = None
+    try:
+        if _revision(_regular(os.fstat(old_fd), db_path)) != _revision(before):
+            _refuse(db_path, "graph changed while opening recovery copy")
+        fd, name = tempfile.mkstemp(prefix=db_path.name + ".corrupt-", suffix=".bak", dir=db_path.parent)
+        backup = Path(name)
+        backup_inode = os.fstat(fd)
+        digest = hashlib.sha256()
+        with os.fdopen(fd, "wb") as dest, os.fdopen(old_fd, "rb", closefd=False) as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                dest.write(chunk)
+                digest.update(chunk)
+            dest.flush()
+            os.fsync(dest.fileno())
+            source.seek(0)
+            check = hashlib.sha256()
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                check.update(chunk)
+            if check.digest() != digest.digest():
+                _refuse(db_path, "graph bytes changed while copying")
+        if _revision(os.fstat(old_fd)) != _revision(before):
+            _refuse(db_path, "graph changed while copying")
+        if _identity(file(backup, optional=False)) != _identity(backup_inode):
+            _refuse(backup, "backup changed during creation")
+        _fsync_dir(db_path.parent)
+        completed = True
+    finally:
+        os.close(old_fd)
+        if backup is not None and not completed:
+            try:
+                if _identity(file(backup, optional=False)) == _identity(backup_inode):
+                    backup.unlink()
+            except (OSError, UnsafeGraphStorage):
+                pass
+    _, old_now = validate(db_path, require_db=True)
+    _, stage_now = validate(staged, require_db=True)
+    if _revision(old_now) != _revision(before) or _revision(stage_now) != _revision(staged_before):
+        _refuse(db_path, f"graph changed before publication; previous private copy retained: {backup}")
+    no_sidecars(db_path)
+    no_sidecars(staged)
+    try:
+        os.replace(staged, db_path)
+    except OSError as exc:
+        raise UnsafeGraphStorage(
+            f"could not atomically replace graph; previous private copy retained: {backup}"
+        ) from exc
+    _fsync_dir(db_path.parent)
+    validate(db_path, require_db=True)
+    return backup
+
+
+def clean_stage(staged: Path, inode) -> None:
+    """Clean only a still-present temporary inode we created."""
+    try:
+        current = file(staged, optional=False)
+        if _identity(current) != _identity(inode):
+            return
+        for suffix in SIDECARS:
+            sidecar = Path(str(staged) + suffix)
+            if file(sidecar) is not None:
+                sidecar.unlink()
+        staged.unlink()
+    except (OSError, UnsafeGraphStorage):
+        pass

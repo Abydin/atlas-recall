@@ -18,7 +18,7 @@ from .bm25 import query_terms, ranked_postings, tokenize
 from .config import default_corpus_dir, resolve_config_path
 
 # Change this directory name if tokenization/index schema semantics change.
-CACHE_VERSION = "lexical-v1"
+CACHE_VERSION = "lexical-v2"
 
 
 def _private_db(root, cache_parent=None):
@@ -93,13 +93,17 @@ class LexicalCache:
         self.close()
 
     def refresh(self):
-        from .corpus import iter_note_paths, note_fingerprint, read_note
+        from .corpus import iter_note_paths, note_fingerprint, read_note, requires_content_verification
         conn = self.conn
         # Serializes cache writers. The short SQLite busy timeout permits
         # falling back to direct safe retrieval rather than blocking a hook.
         conn.execute("BEGIN IMMEDIATE")
         try:
             previous = dict(conn.execute("SELECT key, fingerprint FROM notes"))
+            verify_content = requires_content_verification()
+            previous_hashes = ({key: json.loads(meta).get("content_sha256")
+                                for key, meta in conn.execute("SELECT key, metadata FROM notes")}
+                               if verify_content else {})
             seen = set()
             for path in iter_note_paths(self.root):
                 key = Path(path).relative_to(self.root).with_suffix("").as_posix()
@@ -108,23 +112,30 @@ class LexicalCache:
                 except (OSError, ValueError):
                     continue
                 fingerprint = json.dumps(before, separators=(",", ":"))
-                if previous.get(key) == fingerprint:
+                if previous.get(key) == fingerprint and not verify_content:
                     seen.add(key)
                     continue
                 # Superseded, unreadable or raced notes are never trusted.
                 try:
                     doc = read_note(path, self.root)
                     after = note_fingerprint(path, self.root)
-                    if before != after or doc["key"] != key:
+                    if before != after or doc["fingerprint"] != before or doc["key"] != key:
                         continue
                 except (OSError, ValueError, UnicodeError):
+                    continue
+                digest = doc.get("content_sha256")
+                if not digest:
+                    continue
+                if (verify_content and previous.get(key) == fingerprint
+                        and previous_hashes.get(key) == digest):
+                    # Retain postings only after checking current bytes; no
+                    # retokenization for unchanged Windows notes.
+                    seen.add(key)
                     continue
                 counts = Counter(tokenize(doc["tokens_text"]))
                 metadata = {k: doc[k] for k in ("key", "name", "description",
                            "priority", "superseded_by", "path", "mtime")}
-                if not doc.get("content_sha256"):
-                    continue
-                metadata["content_sha256"] = doc["content_sha256"]
+                metadata["content_sha256"] = digest
                 if doc.get("superseded_by"):
                     counts.clear()
                 conn.execute("DELETE FROM notes WHERE key=?", (key,))

@@ -15,7 +15,7 @@ from typing import Dict, List
 
 from .config import Config
 from .corpus import MAX_NOTE_BYTES, load_corpus, read_note_text, safe_root
-from .distill import VALID_TYPES, clean_slug
+from .distill import VALID_TYPES, clean_slug, match_update_target
 from .files import atomic_write_bytes
 
 PASSTHROUGH_FRONTMATTER_KEYS = ("supersedes", "derived_from")
@@ -72,13 +72,13 @@ def _resolve_update_target(cfg: Config, op: Dict):
         raise ValueError("UPDATE requires a matched memory")
     docs = load_corpus(cfg.notes_dir)
     key, name = target.get("key"), target.get("name")
-    if key:
-        matches = [d for d in docs if d["key"] == key and (not name or d["name"] == name)]
-    else:
-        matches = [d for d in docs if d["name"] == name]
-    if len(matches) != 1:
+    # A modern proposal pins an explicit structured key and, when supplied,
+    # its display name. Legacy name-only proposals use the same ambiguity
+    # checks as distill rather than silently choosing the display namespace.
+    note = match_update_target(key if key is not None else name, docs,
+                               key_only=key is not None)
+    if note is None or (key is not None and name and note["name"] != name):
         raise ValueError(f"update target missing or ambiguous: {key or name!r}")
-    note = matches[0]
     expected = target.get("content_sha256")
     if expected is not None and expected != note["content_sha256"]:
         raise ValueError("update target changed since proposal")
@@ -119,23 +119,51 @@ def _render_note(op, name, description, body, extras, target=None, old=""):
     return result
 
 
-def _visible(text):
-    # Do not let a malicious terminal escape or bidi control spoof the diff.
-    # Keep ordinary Unicode visible and escape all nonprintable controls.
-    return "".join(c if c.isprintable() or c in "\n\t" else f"\\u{ord(c):04x}" for c in text)
+def _visible(text, *, allow_lf=True):
+    """Render potentially untrusted text without ambiguous escape spellings."""
+    # Escape the escape character itself. Fixed-width Unicode escapes avoid
+    # collisions even for non-BMP controls followed by a hex digit. LF is a
+    # layout delimiter only; actual tabs and CR are explicitly visible.
+    pieces = []
+    for c in text:
+        if c == "\\":
+            pieces.append("\\\\")
+        elif (c == "\n" and allow_lf) or c.isprintable():
+            pieces.append(c)
+        elif ord(c) <= 0xFFFF:
+            pieces.append(f"\\u{ord(c):04x}")
+        else:
+            pieces.append(f"\\U{ord(c):08x}")
+    return "".join(pieces)
+
+
+def _lf_lines(text):
+    # Only LF delimits a source line. Unicode separators, CR and other
+    # control characters must remain part of the data shown in the review.
+    parts = text.split("\n")
+    return [p + "\n" for p in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
 
 
 def _describe(op, dest, old, new):
     before_sha = hashlib.sha256(old.encode("utf-8")).hexdigest()
     after_sha = hashlib.sha256(new.encode("utf-8")).hexdigest()
-    diff = "".join(difflib.unified_diff(
-        old.splitlines(keepends=True), new.splitlines(keepends=True),
-        fromfile="current (absent for ADD)", tofile="proposed", n=max(len(old.splitlines()), len(new.splitlines())),
-    ))
+    before, after = _lf_lines(old), _lf_lines(new)
+    diff_parts = []
+    for line in difflib.unified_diff(
+        before, after, fromfile="current (absent for ADD)", tofile="proposed",
+        n=max(len(before), len(after)),
+    ):
+        diff_parts.append(_visible(line))
+        if not line.endswith("\n"):
+            # A source line never starts with this bare marker: diff data has
+            # a leading space, + or -. It records the exact absent LF.
+            diff_parts.append("\n\\ No newline at end of note\n")
     lines = [f"{op['op']} {op['name']!r} (type={op['type']})",
              f"  target: {dest}", f"  before SHA-256: {before_sha}",
-             f"  proposed SHA-256: {after_sha}", diff or "(no text changes)"]
-    return _visible("\n".join(lines))
+             f"  proposed SHA-256: {after_sha}"]
+    return ("\n".join(_visible(line, allow_lf=False) for line in lines) +
+            "\n  review: literal backslashes are doubled; controls are Unicode-escaped.\n" +
+            ("".join(diff_parts) or "(no text changes)"))
 
 
 def apply_ops(ops: List[Dict], cfg: Config, auto_confirm=None) -> Dict:
@@ -154,10 +182,11 @@ def apply_ops(ops: List[Dict], cfg: Config, auto_confirm=None) -> Dict:
             else:
                 target = _resolve_update_target(cfg, op)
                 dest = Path(target["path"])
-                old, expected, digest = read_note_text(dest, root)
+                old, expected, digest = read_note_text(dest, root, normalize_newlines=False)
                 if digest != target["content_sha256"]:
                     raise ValueError("update target changed before review")
-            new = _render_note(op, name, description, body, extras, target, old)
+            new = _render_note(op, name, description, body, extras, target,
+                               old.replace("\r\n", "\n").replace("\r", "\n"))
             print(_describe(op, dest, old, new))
             if auto_confirm is not None:
                 ok = auto_confirm(op)
@@ -175,8 +204,9 @@ def apply_ops(ops: List[Dict], cfg: Config, auto_confirm=None) -> Dict:
                     raise ValueError("update target changed since review")
             atomic_write_bytes(dest, new.encode("utf-8"), expected=expected, new_only=is_add, root=root)
             applied.append(name)
-            print(f"  -> wrote {dest}\n")
+            print(_visible(f"  -> wrote {dest}", allow_lf=False) + "\n")
         except (OSError, ValueError, TypeError, UnicodeError, EOFError, KeyError) as exc:
-            print(_visible(f"{label!r}\n  -> error: {exc}\n"))
+            print(_visible(f"{label!r}", allow_lf=False) + "\n  -> error: " +
+                  _visible(str(exc), allow_lf=False) + "\n")
             errors.append({"name": label, "error": str(exc)})
     return {"applied": applied, "skipped": skipped, "errors": errors}

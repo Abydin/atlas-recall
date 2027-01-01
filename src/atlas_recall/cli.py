@@ -212,14 +212,28 @@ def cmd_index(args) -> int:
         print("index: another indexer is running, skipping", file=sys.stderr)
         return 0
     try:
-        conn = knowledge.connect(db_path, notes_dir=None if args.rebuild else cfg.notes_dir)
-        try:
-            stats = knowledge.run_index_pass(conn, Path(cfg.notes_dir),
-                                             full=args.rebuild or args.full, reset=args.rebuild)
-        finally:
-            conn.close()
+        # Only explicit rebuild authorizes replacing an unreadable graph.
+        corrupt = args.rebuild and knowledge.graph_is_corrupt(db_path)
+        if not corrupt:
+            conn = None
+            try:
+                conn = knowledge.connect(db_path, notes_dir=None if args.rebuild else cfg.notes_dir)
+                stats = knowledge.run_index_pass(conn, Path(cfg.notes_dir),
+                                                 full=args.rebuild or args.full, reset=args.rebuild)
+            except sqlite3.DatabaseError as exc:
+                if not args.rebuild or not knowledge.is_corrupt_sqlite(exc):
+                    raise
+                corrupt = True
+            finally:
+                if conn is not None:
+                    conn.close()
+        if corrupt:
+            stats, backup = knowledge.recover_corrupt_graph(db_path, Path(cfg.notes_dir))
+            print(f"index: recovered corrupt graph; private previous copy: {backup}", file=sys.stderr)
     finally:
         knowledge.release_writer_lock(lock)
+    if stats.get("skipped_invalid_utf8"):
+        print(f"index: skipped {stats['skipped_invalid_utf8']} non-UTF8 note(s)", file=sys.stderr)
     print(
         "index: discovered=%(discovered)d changed=%(changed)d unchanged=%(unchanged)d "
         "removed=%(removed)d edges_verified=%(edges_verified)d "

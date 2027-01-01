@@ -182,7 +182,7 @@ def test_dense_baseline_error_does_not_score_negative_controls(fixture_cfg, monk
 
     docs[0]["content_sha256"] = "test-source-hash"
 
-    def dense_query(query, cfg, topn, strict_index):
+    def dense_query(query, cfg, topn, strict_index, docs):
         assert strict_index
         calls.append(query)
         if query == "negative":
@@ -190,6 +190,7 @@ def test_dense_baseline_error_does_not_score_negative_controls(fixture_cfg, monk
         return [{"key": docs[0]["key"], "content_sha256": docs[0]["content_sha256"]}]
 
     monkeypatch.setattr(eval_mod, "_dense_backend", lambda cfg: (dense_query, "available"))
+    monkeypatch.setattr(eval_mod, "_generation_id", lambda cfg, docs: "a" * 64)
     result = eval_mod.run_eval(fixture_cfg, [("positive", docs[0]["key"]), ("negative", None)], docs=docs, k=1)
     assert calls == ["positive", "negative"]
     assert result["dense_status"] == "error"
@@ -232,12 +233,13 @@ def test_dense_baseline_scores_only_matching_source_hashes(fixture_cfg, monkeypa
     fixture_cfg.dense_enabled = True
 
     def backend(digest):
-        def dense_query(query, cfg, topn, strict_index):
+        def dense_query(query, cfg, topn, strict_index, docs):
             assert strict_index
             return [{"key": docs[0]["key"], "content_sha256": digest}]
         return dense_query
 
     labels = [("positive", docs[0]["key"])]
+    monkeypatch.setattr(eval_mod, "_generation_id", lambda cfg, docs: "a" * 64)
     monkeypatch.setattr(eval_mod, "_dense_backend", lambda cfg: (backend("old"), "available"))
     stale = eval_mod.run_eval(fixture_cfg, labels, docs=docs)
     assert stale["dense_status"] == "error"
@@ -274,3 +276,138 @@ def test_builtin_cli_eval_owns_and_cleans_its_synthetic_cache(monkeypatch, capsy
         assert root.parent in path.parents
         assert not path.exists()
         assert not root.exists()
+
+
+@pytest.mark.parametrize("change", ["added", "changed", "deleted"])
+def test_dense_baseline_invalidates_incomplete_generation_before_queries(fixture_cfg, monkeypatch, change):
+    from atlas_recall import dense
+    from pathlib import Path
+
+    fixture_cfg.dense_enabled = True
+    old_docs = load_corpus(fixture_cfg.notes_dir)
+    manifest = {doc["key"]: doc["content_sha256"] for doc in old_docs}
+    first = Path(old_docs[0]["path"])
+    if change == "added":
+        (first.parent / "new-note.md").write_text("new note content", encoding="utf-8")
+    elif change == "changed":
+        first.write_text("modified note content", encoding="utf-8")
+    else:
+        first.unlink()
+
+    validation_calls, query_calls = [], []
+
+    def validate(cfg, docs):
+        current = {doc["key"]: doc["content_sha256"] for doc in docs}
+        validation_calls.append(current)
+        if current != manifest:
+            raise ValueError("corpus generation mismatch")
+        return "a" * 64
+
+    def query(*args, **kwargs):
+        query_calls.append(args)
+        # Returned hit could be fresh even though other notes are stale.
+        doc = old_docs[1]
+        return [{"key": doc["key"], "content_sha256": doc["content_sha256"]}]
+
+    monkeypatch.setattr(dense, "ollama_reachable", lambda: True)
+    monkeypatch.setattr(dense, "validate_generation", validate, raising=False)
+    monkeypatch.setattr(dense, "query_dense", query)
+    monkeypatch.setattr(eval_mod, "top_pointers", lambda *args, **kwargs: [])
+    result = eval_mod.run_eval(fixture_cfg, [("query", old_docs[1]["key"])])
+
+    assert len(validation_calls) == 1
+    assert not query_calls
+    assert result["dense_status"] == "unverified_generation"
+    assert result["summary"]["dense_hit_rate"] is None
+
+
+def test_dense_baseline_scores_verified_complete_generation(fixture_cfg, monkeypatch):
+    from atlas_recall import dense
+
+    fixture_cfg.dense_enabled = True
+    original = load_corpus(fixture_cfg.notes_dir)
+    generation = {doc["key"]: doc["content_sha256"] for doc in original}
+    queries = []
+    validations = []
+
+    def validate(cfg, docs):
+        revisions = {doc["key"]: doc["content_sha256"] for doc in docs}
+        validations.append(revisions)
+        assert revisions == generation
+        return "a" * 64
+
+    def query(text, cfg, topn, strict_index, docs):
+        # Mirrors query_dense contract: verify generation before raw top-k.
+        assert strict_index
+        validate(cfg, docs)
+        queries.append(text)
+        target = original[0]
+        return [{"key": target["key"], "content_sha256": target["content_sha256"]}]
+
+    monkeypatch.setattr(dense, "ollama_reachable", lambda: True)
+    monkeypatch.setattr(dense, "validate_generation", validate, raising=False)
+    monkeypatch.setattr(dense, "query_dense", query)
+    monkeypatch.setattr(eval_mod, "top_pointers", lambda *args, **kwargs: [])
+    result = eval_mod.run_eval(fixture_cfg, [("positive", original[0]["key"]), ("negative", None)])
+
+    assert len(validations) == 4  # upfront, both queries, final check
+    assert queries == ["positive", "negative"]
+    assert result["dense_status"] == "available"
+    assert result["summary"]["dense_hit_rate"] == 1.0
+    assert result["summary"]["dense_rejection_rate"] == 0.0
+
+
+def test_dense_baseline_invalidates_corpus_drift_during_eval(fixture_cfg, monkeypatch):
+    from atlas_recall import dense
+    from pathlib import Path
+
+    fixture_cfg.dense_enabled = True
+    original = load_corpus(fixture_cfg.notes_dir)
+    query_calls = []
+
+    def query(text, cfg, topn, strict_index, docs):
+        query_calls.append(text)
+        target = original[0]
+        return [{"key": target["key"], "content_sha256": target["content_sha256"]}]
+
+    def mutate_during_actual_query(text, *args, **kwargs):
+        if text == "second":
+            (Path(fixture_cfg.notes_dir) / "added-mid-run.md").write_text("new content")
+        return []
+
+    monkeypatch.setattr(dense, "ollama_reachable", lambda: True)
+    monkeypatch.setattr(dense, "validate_generation", lambda cfg, docs: "a" * 64, raising=False)
+    monkeypatch.setattr(dense, "query_dense", query)
+    monkeypatch.setattr(eval_mod, "top_pointers", mutate_during_actual_query)
+    result = eval_mod.run_eval(
+        fixture_cfg, [("first", original[0]["key"]), ("second", None)]
+    )
+
+    assert query_calls == ["first"]
+    assert result["dense_status"] == "unverified_generation"
+    assert result["summary"]["dense_hit_rate"] is None
+    assert result["summary"]["dense_rejection_rate"] is None
+
+
+
+def test_dense_baseline_discards_partial_rows_if_generation_changes_after_query(fixture_cfg, monkeypatch):
+    from atlas_recall import dense
+
+    fixture_cfg.dense_enabled = True
+    original = load_corpus(fixture_cfg.notes_dir)
+    checks = iter(["a" * 64, "b" * 64])
+
+    def query(text, cfg, topn, strict_index, docs):
+        target = original[0]
+        return [{"key": target["key"], "content_sha256": target["content_sha256"]}]
+
+    monkeypatch.setattr(dense, "ollama_reachable", lambda: True)
+    monkeypatch.setattr(dense, "validate_generation", lambda cfg, docs: next(checks), raising=False)
+    monkeypatch.setattr(dense, "query_dense", query)
+    monkeypatch.setattr(eval_mod, "top_pointers", lambda *args, **kwargs: [])
+    result = eval_mod.run_eval(fixture_cfg, [("query", original[0]["key"])])
+
+    assert result["dense_status"] == "unverified_generation"
+    assert result["summary"]["dense_hit_rate"] is None
+    assert result["rows"][0]["dense"] == []
+    assert result["rows"][0]["dense_ms"] is None

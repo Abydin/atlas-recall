@@ -71,7 +71,7 @@ def _dense_hits(query: str, cfg: Config, topn: int, docs: List[Dict]) -> List[st
         from . import dense as dense_mod
         if not dense_mod.ollama_reachable():
             return []
-        hits = dense_mod.query_dense(query, cfg, topn=topn)
+        hits = dense_mod.query_dense(query, cfg, topn=topn, docs=docs, strict_index=True)
         current = {d["key"]: d.get("content_sha256") for d in docs}
         maximum = float(cfg.dense_dist_max)
         if not math.isfinite(maximum) or not 0 <= maximum <= 2:

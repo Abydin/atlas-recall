@@ -106,6 +106,22 @@ def _dense_backend(cfg: Config):
     return dense_mod.query_dense, "available"
 
 
+def _generation_id(cfg: Config, docs: List[Dict]) -> str:
+    """Verify the complete dense generation, not just a query's top hits."""
+    from . import dense as dense_mod
+
+    generation = dense_mod.validate_generation(cfg, docs)
+    if (not isinstance(generation, str) or len(generation) != 64
+            or any(char not in "0123456789abcdef" for char in generation)):
+        raise ValueError("dense generation identity is not verified")
+    return generation
+
+
+def _source_revisions(docs: List[Dict]):
+    """Snapshot all eligible note keys and revisions for benchmark stability."""
+    return {doc["key"]: doc.get("content_sha256") for doc in docs}
+
+
 def _resolve_expected(expected: Expected, known_keys, by_name):
     """Resolve stable keys first, then unique legacy display names.
 
@@ -159,6 +175,15 @@ def run_eval(cfg: Config, labels: List[Label], docs: Optional[List[Dict]] = None
         by_name.setdefault(d["name"], []).append(d["key"])
     now = time.time()
     dense_query, dense_status = _dense_backend(query_cfg)
+    initial_revisions = _source_revisions(label_docs)
+    generation = None
+    if dense_query is not None:
+        try:
+            generation = _generation_id(query_cfg, label_docs)
+        except Exception:
+            # A fresh-looking top hit cannot prove the rest of the corpus is
+            # indexed. Refuse this baseline before running a single label.
+            dense_query, dense_status = None, "unverified_generation"
 
     rows = []
     missing, ambiguous = set(), set()
@@ -180,24 +205,30 @@ def run_eval(cfg: Config, labels: List[Label], docs: Optional[List[Dict]] = None
         dense_res, dense_ms = [], None
         if dense_query is not None:
             start = time.perf_counter()
-            try:
-                # Raw top-k must come from a verified current index. Do not
-                # reward legacy, missing or partial/stale rows as a good abstention.
-                hits = dense_query(query, query_cfg, topn=k, strict_index=True)[:k]
-                current_docs = load_corpus(cfg.notes_dir) if docs is None else docs
-                digests = {d["key"]: d.get("content_sha256") for d in current_docs}
-                if not hits or any(
-                    not digests.get(h.get("key")) or
-                    h.get("content_sha256") != digests[h["key"]]
-                    for h in hits
-                ):
-                    raise ValueError("unverified dense index")
-                dense_res = [h["key"] for h in hits]
-                dense_ms = (time.perf_counter() - start) * 1000
-            except Exception:
-                # An absent/broken index is not a correct rejection. Disable the
-                # whole baseline so aggregate comparisons use the same label set.
-                dense_query, dense_status = None, "error"
+            current_docs = load_corpus(cfg.notes_dir) if docs is None else docs
+            digests = _source_revisions(current_docs)
+            if digests != initial_revisions:
+                # A changed corpus halfway through cannot support a fair dense
+                # comparison, even if returned hits happen to be unchanged.
+                dense_query, dense_status = None, "unverified_generation"
+            else:
+                try:
+                    # query_dense verifies the complete generation again before
+                    # the embedding query, against the same current snapshot.
+                    hits = dense_query(query, query_cfg, topn=k, strict_index=True,
+                                       docs=current_docs)[:k]
+                    if not hits or any(
+                        not digests.get(h.get("key")) or
+                        h.get("content_sha256") != digests[h["key"]]
+                        for h in hits
+                    ):
+                        raise ValueError("unverified dense index")
+                    dense_res = [h["key"] for h in hits]
+                    dense_ms = (time.perf_counter() - start) * 1000
+                except Exception:
+                    # An absent/broken index is not a correct rejection. Disable
+                    # the whole baseline so aggregate comparisons use one corpus.
+                    dense_query, dense_status = None, "error"
 
         row = {
             "query": query, "expected": expected, "expected_keys": expected_keys,
@@ -215,9 +246,19 @@ def run_eval(cfg: Config, labels: List[Label], docs: Optional[List[Dict]] = None
             row[f"{name}_rejection"] = float(not results) if valid and not positive and available else None
         rows.append(row)
 
+    if dense_status == "available":
+        try:
+            final_docs = load_corpus(cfg.notes_dir) if docs is None else docs
+            if (_source_revisions(final_docs) != initial_revisions
+                    or _generation_id(query_cfg, final_docs) != generation):
+                dense_status = "unverified_generation"
+        except Exception:
+            dense_status = "unverified_generation"
+
     if dense_status != "available":
         for row in rows:
-            # Do not present an incomplete baseline as a real comparison.
+            # Do not present even partial baseline results as a valid comparison.
+            row["dense"], row["dense_ms"] = [], None
             for name in ("p", "recall", "hit", "rejection"):
                 row[f"dense_{name}"] = None
 
