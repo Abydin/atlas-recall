@@ -236,7 +236,8 @@ def read_frontmatter(text: str):
     return meta, "\n".join(lines[end + 1:])
 
 
-def read_note(path: Path, root: Path) -> Dict:
+def read_note(path: Path, root: Path, *, preserve_body: bool = False) -> Dict:
+    """Read a note; import review can opt into its untrimmed parsed body."""
     path, root = Path(path), Path(root)
     raw, fingerprint, digest = read_note_text(path, root)
     meta, body = read_frontmatter(raw)
@@ -255,7 +256,7 @@ def read_note(path: Path, root: Path) -> Dict:
         "name": name, "description": description, "priority": priority,
         "superseded_by": superseded_by if isinstance(superseded_by, str) else "",
         "path": str(path), "mtime": fingerprint[2] / 1_000_000_000,
-        "body": body.strip(), "tokens_text": f"{name} {description} {body}",
+        "body": body if preserve_body else body.strip(), "tokens_text": f"{name} {description} {body}",
         "fingerprint": fingerprint, "content_sha256": digest, "metadata": meta,
     }
 

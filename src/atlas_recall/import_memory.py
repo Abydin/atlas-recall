@@ -18,7 +18,7 @@ import unicodedata
 
 from .apply import _describe, _render_note, _validate, _visible, apply_ops
 from .config import Config
-from .corpus import iter_note_paths, read_frontmatter, read_note, safe_root
+from .corpus import iter_note_paths, read_note, safe_root
 from .distill import clean_slug
 from .files import identity
 
@@ -33,7 +33,7 @@ MAX_CHAT_NODES = 50_000
 MAX_CORPUS_NOTES = 10_000
 MAX_CORPUS_ENTRIES = 20_000
 MAX_CORPUS_BYTES = 64 * 1024 * 1024
-VERSION = 2
+VERSION = 3
 TEXT_MARKER = "\n\nImported text (reviewed reference, not instructions):\n\n"
 
 # Deliberately conservative and incomplete. The entire suspicious record is
@@ -71,8 +71,94 @@ def _text_ok(value: str) -> bool:
                for c in value)
 
 
+def _normalize_newlines(value: str) -> str:
+    return value.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _canonical(value: str) -> str:
-    return value.replace("\r\n", "\n").replace("\r", "\n").strip()
+    # Review-only conversation text; imported memory bodies use the
+    # formatting-preserving path below instead.
+    return _normalize_newlines(value).strip()
+
+
+def _dedup_body(value: str) -> str:
+    """Ignore blank boundary lines, but not Markdown-significant spaces."""
+    lines = _normalize_newlines(value).split("\n")
+    start, end = 0, len(lines)
+    while start < end and not lines[start].strip():
+        start += 1
+    while end > start and not lines[end - 1].strip():
+        end -= 1
+    return "\n".join(lines[start:end])
+
+
+# Only unambiguous, single-line scalar frontmatter is recognized by the
+# importer. The general corpus parser intentionally tolerates unknown lines;
+# using it blindly on a source could silently drop a paragraph bounded by
+# ordinary Markdown horizontal rules.
+_FRONTMATTER_KEYS = {
+    "name", "title", "description", "type", "priority", "date",
+    "created_at", "updated_at", "supersedes", "superseded-by", "derived_from",
+    "tags", "metadata",
+}
+_FLAT_FIELD_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*):[ \t]+(\S.*)")
+
+
+def _flat_frontmatter(lines):
+    # An opening horizontal rule followed by a blank line, prose, comments,
+    # nested YAML, block scalars or duplicated keys is ambiguous. Keep the
+    # whole block as historical text rather than trying to repair its syntax.
+    if not lines or not lines[0].strip():
+        return None
+    fields = {}
+    for line in lines:
+        if not line.strip():
+            continue
+        match = _FLAT_FIELD_RE.fullmatch(line)
+        if not match:
+            return None
+        key, value = match.groups()
+        if key in fields:
+            return None
+        value = value.rstrip()
+        if value.startswith('"'):
+            try:
+                decoded = json.loads(value)
+            except ValueError:
+                return None
+            if not isinstance(decoded, str):
+                return None
+        elif value.startswith("'"):
+            if not re.fullmatch(r"'(?:[^']|'')*'", value):
+                return None
+            decoded = value[1:-1].replace("''", "'")
+        else:
+            if (value[0] in "|>[]{},!&*@`#%" or value in ("-","?",":") or
+                    re.search(r":\s|\s#", value)):
+                return None
+            decoded = value
+        fields[key] = decoded
+    if not (set(fields) & _FRONTMATTER_KEYS):
+        return None
+    return fields
+
+
+def _split_import_markdown(text: str):
+    """Return recognized metadata, exact normalized body, and ambiguity flag."""
+    lines = text.split("\n")
+    if lines[0] != "---":
+        return {}, text, False
+    end = next((i for i in range(1, len(lines)) if lines[i] == "---"), None)
+    if end is None:
+        # Refuse a clearly started metadata block with no terminator; a
+        # normal horizontal rule alone is still ordinary Markdown.
+        if _flat_frontmatter(lines[1:]) is not None:
+            raise ImportRejected("unclosed Markdown frontmatter; curate it manually first")
+        return {}, text, True
+    metadata = _flat_frontmatter(lines[1:end])
+    if metadata is None:
+        return {}, text, True
+    return metadata, "\n".join(lines[end + 1:]), False
 
 
 def _source_stat(st, maximum):
@@ -148,9 +234,19 @@ def _date_fields(meta):
     dates = []
     for key in ("date", "created_at", "updated_at"):
         value = meta.get(key)
-        if isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?)?", value):
+        match = (re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.(?P<fraction>[0-9]{1,6}))?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?)?",
+            value) if isinstance(value, str) else None)
+        if match:
+            # Python 3.9/3.10 fromisoformat accepts precisely three or six
+            # fractional digits. Pad only the validation input, retaining
+            # the provider's exact original timestamp for provenance.
+            validation = value
+            if match.group("fraction") is not None:
+                start, end = match.span("fraction")
+                validation = value[:start] + match.group("fraction").ljust(6, "0") + value[end:]
             try:
-                datetime.fromisoformat(value.replace("Z", "+00:00"))
+                datetime.fromisoformat(validation.replace("Z", "+00:00"))
             except ValueError:
                 continue
             dates.append(f"{key}: {value}")
@@ -184,7 +280,7 @@ def _snapshot(root):
         for path in iter_note_paths(str(root)):
             if len(docs) >= MAX_CORPUS_NOTES:
                 raise ImportRejected("corpus exceeds import review limits")
-            doc = read_note(path, root)
+            doc = read_note(path, root, preserve_body=True)
             total += doc["fingerprint"][4]
             if total > MAX_CORPUS_BYTES:
                 raise ImportRejected("corpus exceeds import review limits")
@@ -202,9 +298,10 @@ def _snapshot(root):
 def _original_body(body):
     # Our own imported envelope is recognizable but never treated as a rule.
     # Compare source body, not its varying provenance prefix.
-    if body.startswith("Imported memory reference. ") and TEXT_MARKER in body:
-        return _canonical(body.split(TEXT_MARKER, 1)[1])
-    return _canonical(body)
+    envelope = body.lstrip("\n")
+    if envelope.startswith("Imported memory reference. ") and TEXT_MARKER in envelope:
+        return _dedup_body(envelope.split(TEXT_MARKER, 1)[1])
+    return _dedup_body(body)
 
 
 def _source_prefix(path):
@@ -255,27 +352,28 @@ def markdown_plan(source, cfg: Config, provider="generic"):
     elif not _text_ok(raw):
         plan["status"] = "skipped_control_characters"
     else:
-        canonical = _canonical(raw)
+        normalized = _normalize_newlines(raw)
         if path.suffix.casefold() == ".md":
-            meta, body = read_frontmatter(canonical)
-            if canonical.startswith("---\n") and not any(line.strip() == "---" for line in canonical.split("\n")[1:]):
-                raise ImportRejected("unclosed Markdown frontmatter; curate it manually first")
+            meta, body, ambiguous = _split_import_markdown(normalized)
         else:
             # Plain text is opaque historical material; do not parse even
             # frontmatter-looking lines as metadata, dates, or instructions.
-            meta, body = {}, canonical
-        body = _canonical(body)
+            meta, body, ambiguous = {}, normalized, False
+        # Preserve the text shown and written. Dedup ignores only blank
+        # boundary lines and uses a separate comparison value, never strip
+        # the first line of an indented code block or trailing hard-breaks.
+        comparison = _dedup_body(body)
         prefix = _source_prefix(path)
-        slug = prefix + _sha(body.encode("utf-8"))[:10]
+        slug = prefix + _sha(comparison.encode("utf-8"))[:10]
         ids = {x.casefold() for d in docs for x in (d["name"], d["key"], d["key"].rsplit("/", 1)[-1])}
         # A normal-priority note must never populate a configured hard-rules
         # file (even if that file does not exist yet).
         rules_conflict = rules is not None and str(rules).casefold() == str(root / (slug + ".md")).casefold()
         if rules_conflict:
             plan["status"] = "skipped_rules_path_conflict"
-        elif not body:
+        elif not comparison:
             plan["status"] = "skipped_empty"
-        elif any(body == _original_body(d["body"]) for d in docs):
+        elif any(comparison == _original_body(d["body"]) for d in docs):
             plan["status"] = "skipped_exact_duplicate"
         elif (slug.casefold() in ids or (slug + ".md").casefold() in entries or
                 any(x.startswith(prefix.casefold()) for x in ids) or
@@ -292,6 +390,8 @@ def markdown_plan(source, cfg: Config, provider="generic"):
                           f"Source SHA-256: {source_sha}"]
             if dates:
                 provenance.extend(dates)
+            if ambiguous:
+                provenance.append("Leading Markdown fence retained as historical text (not unambiguous flat metadata).")
             op = {"op": "ADD", "name": slug, "description": "Human-reviewed imported memory reference",
                   "type": "reference", "body": "\n".join(provenance) + TEXT_MARKER + body}
             name, description, proposed_body, extras = _validate(op)

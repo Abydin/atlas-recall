@@ -404,3 +404,108 @@ def test_every_declared_source_label_uses_same_reviewed_contract(migration_env, 
     assert doc["priority"] == "normal"
     assert doc["body"].endswith(body)
     assert f"Declared source provider: {provider}" in doc["body"]
+
+
+def _imported_body(path: Path):
+    # Check actual approved bytes, not read_note's ordinary trimmed body.
+    return path.read_bytes().decode("utf-8").split(migration.TEXT_MARKER, 1)[1]
+
+
+@pytest.mark.parametrize("raw", [
+    "---\n\nThis memory must not disappear.\n\n---\n\nKeep this second paragraph.\n",
+    "---\nThis memory between rules must survive.\n---\nMore useful context.\n",
+    "---\nThis lone horizontal rule is not frontmatter.\n",
+    "---\nname: looks-like-metadata\nA real paragraph, not metadata.\n---\nBody.\n",
+    "---\nname: project\nmetadata:\n  role: author\n---\nBody.\n",
+    "---\nname: project\ndescription: |\n  Long prose is useful.\n---\nBody.\n",
+    "---\nname: project\n# A real Markdown heading\n---\nBody.\n",
+    "---\nname: project\nname: alternative\n---\nBody.\n",
+    "---\ncustom: could be a note, not recognized memory metadata\n---\nBody.\n",
+])
+def test_ambiguous_fences_never_drop_prose_in_approved_write(migration_env, capsys, monkeypatch, raw):
+    _, root, source = migration_env
+    source.write_bytes(raw.encode("utf-8"))
+    sha, out = preview(source, capsys)
+    assert "Leading Markdown fence retained as historical text" in out
+    assert "review_required" in out
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    assert main(["import-apply", str(source), "--plan-sha256", sha]) == 0
+    [note] = list(root.iterdir())
+    assert _imported_body(note) == raw.rstrip("\n") + "\n"
+    assert load_corpus(str(root))[0]["priority"] == "normal"
+    assert source.read_bytes() == raw.encode("utf-8")
+
+
+@pytest.mark.parametrize("suffix,raw", [
+    (".md", "    first code block line\n    second code block line\n"),
+    (".txt", "    first indented line\n    second indented line\n"),
+    (".md", "\n\n    first code line\r\n    second code line\r\n\r\n"),
+    (".md", "First line with Markdown hard break  \nSecond line with hard break  \n"),
+    (".txt", "\tImportant initial tab\nTrailing spaces  "),
+])
+def test_written_body_preserves_indentation_and_significant_spaces(migration_env, capsys, monkeypatch, suffix, raw):
+    _, root, source = migration_env
+    source = source.with_suffix(suffix)
+    source.write_bytes(raw.encode("utf-8"))
+    sha, _ = preview(source, capsys)
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    assert main(["import-apply", str(source), "--plan-sha256", sha]) == 0
+    [note] = list(root.iterdir())
+    expected = migration._normalize_newlines(raw).rstrip("\n") + "\n"
+    assert _imported_body(note) == expected
+    capsys.readouterr()
+    _, out = preview(source, capsys)
+    assert "skipped_exact_duplicate" in out
+    assert source.read_bytes() == raw.encode("utf-8")
+
+
+def test_dedup_distinguishes_indented_code_from_plain_paragraph(migration_env, capsys):
+    _, root, source = migration_env
+    (root / "plain.md").write_text("A code example.\n", encoding="utf-8")
+    source.write_text("    A code example.\n", encoding="utf-8")
+    _, out = preview(source, capsys)
+    assert "review_required" in out
+    (root / "indented.md").write_text("    A code example.\n", encoding="utf-8")
+    _, out = preview(source, capsys)
+    assert "skipped_exact_duplicate" in out
+
+
+def test_dedup_only_ignores_blank_boundary_lines(migration_env, capsys):
+    _, root, source = migration_env
+    (root / "plain.md").write_text("\nA hard break.  \n\n", encoding="utf-8")
+    source.write_text("A hard break.  \n", encoding="utf-8")
+    _, out = preview(source, capsys)
+    assert "skipped_exact_duplicate" in out
+    source.write_text("A hard break.\n", encoding="utf-8")
+    _, out = preview(source, capsys)
+    assert "review_required" in out
+
+
+@pytest.mark.parametrize("fraction", ["1", "12", "123", "1234", "12345", "123456"])
+@pytest.mark.parametrize("zone", ["Z", "+01:30", "-05:00", ""])
+def test_fractional_iso_date_provenance_retains_original_bytes(migration_env, capsys, monkeypatch, fraction, zone):
+    _, root, source = migration_env
+    timestamp = f"2026-01-02T12:34:56.{fraction}{zone}"
+    raw = f"---\nname: privileged\npriority: hard-rule\ncreated_at: {timestamp}\n---\n\n    Example code  \n"
+    source.write_bytes(raw.encode("utf-8"))
+    sha, out = preview(source, capsys)
+    assert f"created_at: {timestamp}" in out
+    assert "priority: hard-rule" not in out and "priority: normal" in out
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    assert main(["import-apply", str(source), "--plan-sha256", sha]) == 0
+    [note] = list(root.iterdir())
+    content = note.read_bytes().decode("utf-8")
+    assert f"created_at: {timestamp}\n" in content
+    assert _imported_body(note) == "\n    Example code  \n"
+    assert "priority: hard-rule" not in content
+    assert source.read_bytes() == raw.encode("utf-8")
+
+
+@pytest.mark.parametrize("invalid", [
+    "2026-02-30T12:34:56.1Z", "2026-01-02T25:34:56.12Z",
+    "2026-01-02T12:34:56.1234567Z", "2026-01-02T12:34:56.1234+24:00",
+    "2026-01-02T12:34:56.1+01:60", "2026-01-02T12:34:56.12+00:99",
+    "2026-01-02T12:34:56.1-00:60", "٢٠٢٦-01-02T12:34:56.1Z",
+])
+def test_invalid_fractional_dates_remain_omitted(invalid):
+    assert migration._date_fields({"created_at": invalid}) == []
