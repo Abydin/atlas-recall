@@ -1,2 +1,5 @@
 recursive-include tests *.py
-include LICENSE README.md
+recursive-include scripts *.py
+include LICENSE README.md CHANGELOG.md CONTRIBUTING.md
+include docs/recall-demo.gif
+include examples/keyword_rules.json
