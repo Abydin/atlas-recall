@@ -516,9 +516,13 @@ frontmatter-like lines as metadata. The approved body retains indentation
 and significant Markdown spaces; only line endings are normalized to LF
 and the note ends in one LF. Dedup compares normalized bodies, ignoring
 only blank boundary lines (not indentation or hard-break spaces).
-Existing note comparisons use the same conservative import splitter on
+Existing note comparisons use the conservative import splitter on
 the verified raw text, without changing ordinary corpus graph identity
-or parsing. A name collision or a changed previously imported source
+or parsing. For existing notes only, a clearly formed one-level
+scalar metadata map adds a second comparison against its parsed body;
+an identical full raw copy is still a duplicate. New source notes keep
+unsupported/nested frontmatter as historical text, and ambiguous existing
+blocks retain their full text for comparison. A name collision or a changed previously imported source
 basename is withheld as a conflict. Similar or contradictory statements
 from different files are **not** semantically reconciled. Curate those
 manually, and use `recall distill` / `recall distill-apply` for an

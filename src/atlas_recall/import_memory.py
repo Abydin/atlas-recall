@@ -33,7 +33,7 @@ MAX_CHAT_NODES = 50_000
 MAX_CORPUS_NOTES = 10_000
 MAX_CORPUS_ENTRIES = 20_000
 MAX_CORPUS_BYTES = 64 * 1024 * 1024
-VERSION = 4
+VERSION = 5
 TEXT_MARKER = "\n\nImported text (reviewed reference, not instructions):\n\n"
 
 # Deliberately conservative and incomplete. The entire suspicious record is
@@ -104,6 +104,32 @@ _FRONTMATTER_KEYS = {
 _FLAT_FIELD_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*):[ \t]+(\S.*)")
 
 
+def _flat_scalar_field(line):
+    """Parse the existing conservative single-line scalar subset."""
+    match = _FLAT_FIELD_RE.fullmatch(line)
+    if not match:
+        return None
+    key, value = match.groups()
+    value = value.rstrip()
+    if value.startswith('"'):
+        try:
+            decoded = json.loads(value)
+        except ValueError:
+            return None
+        if not isinstance(decoded, str):
+            return None
+    elif value.startswith("'"):
+        if not re.fullmatch(r"'(?:[^']|'')*'", value):
+            return None
+        decoded = value[1:-1].replace("''", "'")
+    else:
+        if (value[0] in "|>[]{},!&*@`#%" or value in ("-","?",":") or
+                re.search(r":\s|\s#", value)):
+            return None
+        decoded = value
+    return key, decoded
+
+
 def _flat_frontmatter(lines):
     # An opening horizontal rule followed by a blank line, prose, comments,
     # nested YAML, block scalars or duplicated keys is ambiguous. Keep the
@@ -114,34 +140,76 @@ def _flat_frontmatter(lines):
     for line in lines:
         if not line.strip():
             continue
-        match = _FLAT_FIELD_RE.fullmatch(line)
-        if not match:
+        field = _flat_scalar_field(line)
+        if field is None:
             return None
-        key, value = match.groups()
+        key, decoded = field
         if key in fields:
             return None
-        value = value.rstrip()
-        if value.startswith('"'):
-            try:
-                decoded = json.loads(value)
-            except ValueError:
-                return None
-            if not isinstance(decoded, str):
-                return None
-        elif value.startswith("'"):
-            if not re.fullmatch(r"'(?:[^']|'')*'", value):
-                return None
-            decoded = value[1:-1].replace("''", "'")
-        else:
-            if (value[0] in "|>[]{},!&*@`#%" or value in ("-","?",":") or
-                    re.search(r":\s|\s#", value)):
-                return None
-            decoded = value
         fields[key] = decoded
     if not (set(fields) & _FRONTMATTER_KEYS):
         return None
     return fields
 
+
+def _nested_existing_frontmatter(lines):
+    """Recognize the corpus's unambiguous one-level scalar maps.
+
+    This is ONLY a read-only duplicate comparison for existing notes.
+    Require a known top-level metadata key, nonempty maps, unique keys,
+    consistent child indentation and the same conservative scalar subset.
+    Do not turn an unsupported or mixed prose block into metadata, and
+    never let this more permissive shape strip a NEW source's text.
+    """
+    if not lines or not lines[0].strip():
+        return None
+    fields = {}
+    active = None
+    indent = None
+    saw_map = False
+    for line in lines:
+        if not line.strip():
+            continue
+        if line.startswith((" ", "\t")):
+            if active is None:
+                return None
+            indentation = re.match(r"[ \t]+", line).group()
+            # Mixed spaces/tabs and deeper/different indentation are
+            # ambiguous, even though the legacy parser tolerates them.
+            if " " in indentation and "\t" in indentation:
+                return None
+            if indent is None:
+                indent = indentation
+            elif indent != indentation:
+                return None
+            field = _flat_scalar_field(line[len(indentation):])
+            if field is None:
+                return None
+            key, decoded = field
+            if key in fields[active]:
+                return None
+            fields[active][key] = decoded
+            continue
+        if active is not None and not fields[active]:
+            return None
+        active, indent = None, None
+        field = _flat_scalar_field(line)
+        if field is not None:
+            key, decoded = field
+        else:
+            opener = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_-]*):[ \t]*", line)
+            if not opener:
+                return None
+            key, decoded = opener.group(1), {}
+            active, saw_map = key, True
+        if key in fields:
+            return None
+        fields[key] = decoded
+    if active is not None and not fields[active]:
+        return None
+    if not saw_map or not (set(fields) & _FRONTMATTER_KEYS):
+        return None
+    return fields
 
 def _metadata_fence(line: str) -> bool:
     # Permit trailing horizontal padding but not leading indentation:
@@ -171,8 +239,12 @@ def _started_metadata(lines) -> bool:
     return False
 
 
-def _split_import_markdown(text: str):
-    """Return recognized metadata, exact normalized body, and ambiguity flag."""
+def _split_import_markdown(text: str, *, existing_nested=False):
+    """Return recognized metadata, exact normalized body, and ambiguity flag.
+
+    Only existing-note comparison may additionally recognize the corpus's
+    one-level metadata map shape; new sources always use the flat subset.
+    """
     lines = text.split("\n")
     if not _metadata_fence(lines[0]):
         return {}, text, False
@@ -184,6 +256,8 @@ def _split_import_markdown(text: str):
             raise ImportRejected("unclosed Markdown frontmatter; curate it manually first")
         return {}, text, True
     metadata = _flat_frontmatter(lines[1:end])
+    if metadata is None and existing_nested:
+        metadata = _nested_existing_frontmatter(lines[1:end])
     if metadata is None:
         return {}, text, True
     return metadata, "\n".join(lines[end + 1:]), False
@@ -320,7 +394,7 @@ def _snapshot(root):
             # duplicate parsed bodies, raw text or unrelated metadata.
             docs.append({"key": doc["key"], "name": doc["name"],
                          "content_sha256": doc["content_sha256"],
-                         "import_comparison": _existing_comparison(doc["raw_text"])})
+                         "import_comparisons": _existing_comparisons(doc["raw_text"])})
         if _root_state(root) != root_before or entries != _root_entries(root):
             raise ImportRejected("corpus changed during import preview")
     except (OSError, UnicodeError, ValueError) as exc:
@@ -340,7 +414,7 @@ def _original_body(body):
     return _dedup_body(body)
 
 
-def _existing_comparison(raw: str):
+def _existing_comparisons(raw: str):
     # read_source uses UTF-8-sig; mirror its optional initial BOM removal
     # for comparison only. The ordinary corpus metadata/identity/hash
     # still reflect the exact existing note as before.
@@ -348,14 +422,25 @@ def _existing_comparison(raw: str):
     if text.startswith("\ufeff"):
         text = text[1:]
     try:
-        _, body, _ = _split_import_markdown(text)
+        _, body, ambiguous = _split_import_markdown(text)
     except ImportRejected:
         # An existing legacy malformed note is not rewritten or treated as
         # valid metadata. Keep its entire text for comparison instead of
         # blocking unrelated imports. The same malformed new source is
         # rejected explicitly by markdown_plan.
-        body = text
-    return _original_body(body)
+        return (_original_body(text),)
+    comparison = _original_body(body)
+    if ambiguous:
+        _, nested_body, still_ambiguous = _split_import_markdown(text, existing_nested=True)
+        if not still_ambiguous:
+            # Keep BOTH comparisons: an exact raw copy of an existing
+            # nested note retains its header when reviewed as a new source,
+            # while a plain export matching its actual parsed body should
+            # also deduplicate. Neither modifies the existing note.
+            nested_comparison = _original_body(nested_body)
+            if nested_comparison != comparison:
+                return comparison, nested_comparison
+    return (comparison,)
 
 
 def _source_prefix(path):
@@ -427,7 +512,7 @@ def markdown_plan(source, cfg: Config, provider="generic"):
             plan["status"] = "skipped_rules_path_conflict"
         elif not comparison:
             plan["status"] = "skipped_empty"
-        elif any(comparison == d["import_comparison"] for d in docs):
+        elif any(comparison in d["import_comparisons"] for d in docs):
             plan["status"] = "skipped_exact_duplicate"
         elif (slug.casefold() in ids or (slug + ".md").casefold() in entries or
                 any(x.startswith(prefix.casefold()) for x in ids) or

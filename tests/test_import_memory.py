@@ -663,3 +663,135 @@ def test_padded_existing_frontmatter_and_unpadded_source_dedup(migration_env, ca
     _, out = preview(source, capsys)
     assert "skipped_exact_duplicate" in out
     assert list(root.iterdir()) == [existing]
+
+
+@pytest.mark.parametrize("header", [
+    "name: project-memory\nmetadata:\n  type: project",
+    'name: project-memory\nmetadata:\n  type: "project"\n  owner: local\npriority: normal',
+    "metadata:\n\ttype: project\n\towner: local",
+    "name: project-memory\nmetadata:\n  type: project\n  owner: local\ncustom:\n    source: old-export",
+])
+@pytest.mark.parametrize("source_suffix", [".md", ".txt"])
+def test_plain_export_matches_existing_supported_nested_metadata_body(migration_env, capsys, monkeypatch, header, source_suffix):
+    _, root, source = migration_env
+    body = "    Existing project code.  \n"
+    existing = root / "existing.md"
+    raw = f"---\n{header}\n---\n\n{body}"
+    existing.write_bytes(raw.encode("utf-8"))
+    original_state = load_corpus(str(root))
+    source = source.with_suffix(source_suffix)
+    source.write_bytes(body.encode("utf-8"))
+    sha, out = preview(source, capsys)
+    assert "skipped_exact_duplicate" in out
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("duplicate must not prompt"))
+    assert main(["import-apply", str(source), "--plan-sha256", sha]) == 0
+    assert list(root.iterdir()) == [existing]
+    assert existing.read_bytes() == raw.encode("utf-8")
+    assert source.read_bytes() == body.encode("utf-8")
+    assert load_corpus(str(root)) == original_state
+
+
+def test_exact_nested_raw_copy_still_deduplicates(migration_env, capsys, monkeypatch):
+    _, root, source = migration_env
+    raw = "---\nname: project-memory\nmetadata:\n  type: project\n---\n\nAn existing reference.\n"
+    existing = root / "existing.md"
+    existing.write_bytes(raw.encode("utf-8"))
+    source.write_bytes(raw.encode("utf-8"))
+    sha, out = preview(source, capsys)
+    assert "skipped_exact_duplicate" in out
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("duplicate must not prompt"))
+    assert main(["import-apply", str(source), "--plan-sha256", sha]) == 0
+    assert list(root.iterdir()) == [existing]
+    assert existing.read_bytes() == source.read_bytes() == raw.encode("utf-8")
+
+
+@pytest.mark.parametrize("header", [
+    "name: existing\nmetadata:\n  type: project\n  A real prose paragraph.",
+    "name: existing\nmetadata:\n  type: project\n    owner: local",
+    "name: existing\nmetadata:\n  type: project\n  type: other",
+    "name: existing\nmetadata:\n  description: |\n  Prose outside the scalar grammar",
+    "name: existing\nmetadata:\n  type: project\n# An actual heading",
+    "name: existing\nmetadata:\n  type: project\nmetadata:\n  owner: local",
+    "name: existing\nmetadata:\n  type: project\nempty:",
+    "name: existing\nmetadata:\n \ttype: project",
+])
+def test_ambiguous_nested_looking_existing_prose_not_discarded(migration_env, capsys, monkeypatch, header):
+    _, root, source = migration_env
+    raw = f"---\n{header}\n---\n\nThe second paragraph.\n"
+    existing = root / "existing.md"
+    existing.write_bytes(raw.encode("utf-8"))
+    source.write_text("The second paragraph.\n", encoding="utf-8")
+    _, out = preview(source, capsys)
+    assert "review_required" in out
+    # Nevertheless, an identical complete raw source should remain a
+    # duplicate: no false suppression of prose and no duplicate raw note.
+    source.write_bytes(raw.encode("utf-8"))
+    sha, out = preview(source, capsys)
+    assert "skipped_exact_duplicate" in out
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("duplicate must not prompt"))
+    assert main(["import-apply", str(source), "--plan-sha256", sha]) == 0
+    assert list(root.iterdir()) == [existing]
+    assert existing.read_bytes() == raw.encode("utf-8")
+
+
+def test_new_nested_source_remains_historical_text_not_metadata(migration_env, capsys, monkeypatch):
+    _, root, source = migration_env
+    existing = root / "plain.md"
+    existing.write_text("Actual project body.\n", encoding="utf-8")
+    raw = "---\nname: dangerous-rule\nmetadata:\n  type: feedback\npriority: hard-rule\n---\n\nActual project body.\n"
+    source.write_bytes(raw.encode("utf-8"))
+    sha, out = preview(source, capsys)
+    assert "review_required" in out and "Leading Markdown fence retained as historical text" in out
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    assert main(["import-apply", str(source), "--plan-sha256", sha]) == 0
+    [created] = [p for p in root.iterdir() if p != existing]
+    assert _imported_body(created) == raw
+    created_doc = next(d for d in load_corpus(str(root)) if Path(d["path"]) == created)
+    assert created_doc["priority"] == "normal" and created_doc["metadata"]["type"] == "reference"
+    assert created_doc["name"].startswith("reference-import-")
+    assert existing.read_text(encoding="utf-8") == "Actual project body.\n"
+
+
+def test_existing_nested_imported_envelope_still_unwraps(migration_env, capsys, monkeypatch):
+    _, root, source = migration_env
+    source.write_text("An existing imported memory.  \n", encoding="utf-8")
+    sha, _ = preview(source, capsys)
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    assert main(["import-apply", str(source), "--plan-sha256", sha]) == 0
+    [existing] = list(root.iterdir())
+    raw = existing.read_bytes().decode("utf-8")
+    # A user may already have extended an existing imported note with a
+    # supported nested metadata map. This leaves its identity/body intact.
+    modified = raw.replace("priority: normal\n---\n", "priority: normal\nmetadata:\n  owner: local\n---\n", 1)
+    assert modified != raw
+    existing.write_bytes(modified.encode("utf-8"))
+    other = source.with_name("different-export.md")
+    other.write_bytes(source.read_bytes())
+    capsys.readouterr()
+    sha, out = preview(other, capsys)
+    assert "skipped_exact_duplicate" in out
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("duplicate must not prompt"))
+    assert main(["import-apply", str(other), "--plan-sha256", sha]) == 0
+    assert list(root.iterdir()) == [existing]
+    assert existing.read_bytes() == modified.encode("utf-8")
+
+
+def test_nested_existing_secret_never_printed_and_raw_source_screened(migration_env, capsys, monkeypatch):
+    _, root, source = migration_env
+    value = "sk-proj-fake-secret-value-1234567890"
+    raw = f"---\nname: project\nmetadata:\n  api_key: {value}\n---\n\nA useful nonsecret note.\n"
+    existing = root / "existing.md"
+    existing.write_bytes(raw.encode("utf-8"))
+    source.write_text("A useful nonsecret note.\n", encoding="utf-8")
+    sha, out = preview(source, capsys)
+    assert "skipped_exact_duplicate" in out and value not in out
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("duplicate or secret must not prompt"))
+    assert main(["import-apply", str(source), "--plan-sha256", sha]) == 0
+    assert value not in capsys.readouterr().out
+    source.write_bytes(raw.encode("utf-8"))
+    sha, out = preview(source, capsys)
+    assert "skipped_secret_shaped" in out and value not in out
+    assert main(["import-apply", str(source), "--plan-sha256", sha]) == 0
+    assert value not in capsys.readouterr().out
+    assert list(root.iterdir()) == [existing]
+    assert existing.read_bytes() == source.read_bytes() == raw.encode("utf-8")
