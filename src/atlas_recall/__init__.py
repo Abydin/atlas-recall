@@ -1,4 +1,4 @@
-"""atlas-recall: deterministic markdown memory for Claude Code.
+"""atlas-recall: local, model-independent Markdown memory for AI assistants.
 
 Public surface:
     from atlas_recall import top_pointers, format_pointer_block, load_config
@@ -14,4 +14,4 @@ __all__ = [
     "score_docs",
 ]
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

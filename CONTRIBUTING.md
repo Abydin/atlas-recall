@@ -97,6 +97,24 @@ Local success on one OS does not establish portability: verify the actual
 macOS/Windows CI jobs before claiming the matrix passes. Do not bump the
 release version or publish automatically as part of a source fix.
 
+For an explicitly authorized package release, prepare the version in both
+`pyproject.toml` and `src/atlas_recall/__init__.py`, update the changelog
+and release-specific documentation, and build **both** the source archive
+and wheel from the reviewed clean source:
+
+```sh
+python -m pip install build twine
+python -m build
+python -m twine check dist/*
+python scripts/smoke_wheel.py dist
+```
+
+Verify archive contents, build the source archive in an isolated environment,
+and verify package metadata and console scripts. Confirm CI on the exact
+release source before publishing. Never include credentials or real user
+data in an artifact. Publish only with an existing authorized maintainer
+account and verify the published version and files before reporting success.
+
 ## Reporting a bug
 
 Open an issue with the OS, Python version, `recall --version` (or installed

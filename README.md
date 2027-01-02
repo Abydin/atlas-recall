@@ -16,31 +16,33 @@ runtime package dependencies, vector database, embedding model, API key,
 background service, or network request for retrieval. Optional local semantic
 search uses Chroma and Ollama.
 
-![Atlas Recall indexes sample Markdown notes, retrieves a coffee-brewing note, finds a bike-maintenance note, and follows wikilinks from the coffee-brewing note.](docs/recall-demo.gif)
+![Atlas Recall indexes sample Markdown notes, retrieves a coffee-brewing note, finds a bike-maintenance note, and follows wikilinks from the coffee-brewing note.](https://raw.githubusercontent.com/Abydin/atlas-recall/a09d67eb36bc71256cfefa44865dd42c94642436/docs/recall-demo.gif)
 
 The demo GIF illustrates the original CLI workflow using synthetic notes;
 it does not prove the performance or security of this revision.
 
-> Release status: the published PyPI package is still **0.3.0**. This
-> development README describes the newer source candidate, including its
-> retrieval, cache, evaluation, curation and migration safeguards. Those changes are
-> not in the published 0.3.0 wheel yet. Use a reviewed source checkout to
-> try the candidate.
+> This README documents Atlas Recall **0.4.0**. See the
+> [changelog](https://github.com/Abydin/atlas-recall/blob/master/CHANGELOG.md)
+> for changes and upgrade notes. Check `recall --version` to confirm your
+> installed package; the memory-import commands require 0.4.0 or later.
 
 ## Install
 
 Python 3.9+ is the intended base compatibility target. The optional MCP
 server needs Python 3.10+ and its own dependencies.
 
-Install the currently released version with pipx:
+Install the available PyPI version with pipx:
 
 ```sh
 pipx install atlas-recall
+recall --version
 ```
 
-Or use `pip install atlas-recall` in a virtual environment. For the
-development candidate described below, use a reviewed source checkout on
-the commit or branch you intend to test:
+Or use `pip install atlas-recall` in a virtual environment. Existing users
+can upgrade with `pipx upgrade atlas-recall` or
+`python -m pip install --upgrade atlas-recall`. To test a particular source
+revision instead, use a reviewed checkout on the commit or branch you
+intend to test:
 
 ```sh
 git clone https://github.com/Abydin/atlas-recall
@@ -52,7 +54,9 @@ python -m pip install .
 ```
 
 The base install requires no extra runtime libraries. Install optional extras
-only when needed (from the same source checkout):
+only when needed, e.g. `python -m pip install "atlas-recall[mcp]"` or
+`python -m pip install "atlas-recall[dense]"` from PyPI. For a source
+checkout, use:
 
 ```sh
 python -m pip install ".[mcp]"    # local stdio MCP server (Python 3.10+)
@@ -60,8 +64,13 @@ python -m pip install ".[dense]"  # optional Chroma + Ollama semantic retrieval
 ```
 
 These are POSIX shell examples. Windows uses its own virtual environment
-activation syntax; native Windows execution has not been verified for this
-candidate. See [CONTRIBUTING.md](CONTRIBUTING.md) for local tests.
+activation syntax. The CI portability matrix exercises the installed wheel
+on hosted Linux, macOS and Windows runners. Interactive terminal migration
+smoke uses a POSIX PTY; Windows preview and approval behavior are covered
+by actual CLI preview and rejection checks plus the test suite, not a
+native interactive PTY smoke. See
+[CONTRIBUTING.md](https://github.com/Abydin/atlas-recall/blob/master/CONTRIBUTING.md)
+for local tests.
 
 ## Try it with a small, synthetic corpus
 
@@ -172,8 +181,8 @@ recall install --client claude-code
 ```
 
 These are supported installer routes in the implementation, not a claim
-that every current client version was exercised natively in this candidate's
-test run. A custom host can configure the CLI or stdio MCP itself. Cline's
+that every current client version was exercised natively in the
+portability tests. A custom host can configure the CLI or stdio MCP itself. Cline's
 installer expects the standard VS Code globalStorage path; other editions
 may require manual configuration.
 
@@ -460,9 +469,9 @@ formats.
 ### Preview and import a reviewed memory file
 
 Use a private terminal, not a shared log or an agent transcript. These
-commands are part of the development source, not the published 0.3.0
-package. After installing a reviewed development checkout, configure the
-destination once with `recall init /path/to/notes`, then:
+commands require Atlas Recall 0.4.0 or later. Confirm with
+`recall --version`, configure the destination once with
+`recall init /path/to/notes`, then:
 
 ```sh
 recall import-preview /path/to/private-export/MEMORY.md --provider claude
@@ -597,7 +606,7 @@ additions. The built-in fixture contains only synthetic notes and uses
 an owned temporary corpus/cache; it does not evaluate your personal
 notes. Use it as a regression check, not a general benchmark.
 
-On one cloud Linux / Python 3.12 run of the development candidate
+On one Linux / Python 3.12 run during 0.4.0 development
 (with the cache-isolation patch), the default fixture at k=3 reported:
 
 | Metric | Observed |
@@ -670,10 +679,10 @@ user/session filter.
 Useful fields in the generated config include `notes_dir`, `top_k`,
 `min_score`, `recency_halflife_days`, optional `rules_path` and
 `keyword_rules`, and the opt-in dense settings. See
-[`examples/keyword_rules.json`](examples/keyword_rules.json) for the
+[`examples/keyword_rules.json`](https://github.com/Abydin/atlas-recall/blob/a09d67eb36bc71256cfefa44865dd42c94642436/examples/keyword_rules.json) for the
 format; these rules are not enabled by default.
 
-When moving from an older release to this development code, keep your
+When upgrading from an older release to 0.4.0, keep your
 Markdown sources/configuration backed up, run `recall index --rebuild`
 to rebuild the derived graph, and, if you use semantic retrieval,
 `recall index --dense` to build a fresh, complete generation manifest
@@ -700,12 +709,12 @@ sidecar is refused unchanged, even on `--rebuild`. If you hit this
 refusal, inspect the configured location and choose a separate private
 owner-controlled config/corpus for a fresh derived graph; do not force
 access to the rejected file. Windows reparse/link guards are present,
-but native ACL enforcement was not exercised in this candidate; keep
+but native ACL enforcement was not separately verified; keep
 storage in an OS-protected user-private directory.
 
 The lexical cache builds automatically using its new v2 namespace;
 the old v1 derived cache is not reused. Prefer a separate derived
-location for testing candidate code; do not point multiple corpora at
+location for testing development revisions; do not point multiple corpora at
 the same custom Chroma directory/collection.
 
 The current implementation is meant for local personal/small-project
@@ -732,4 +741,4 @@ injections. Re-measure with your own non-sensitive labels.
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](https://github.com/Abydin/atlas-recall/blob/a09d67eb36bc71256cfefa44865dd42c94642436/LICENSE).
