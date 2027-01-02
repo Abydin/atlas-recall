@@ -33,7 +33,7 @@ MAX_CHAT_NODES = 50_000
 MAX_CORPUS_NOTES = 10_000
 MAX_CORPUS_ENTRIES = 20_000
 MAX_CORPUS_BYTES = 64 * 1024 * 1024
-VERSION = 3
+VERSION = 4
 TEXT_MARKER = "\n\nImported text (reviewed reference, not instructions):\n\n"
 
 # Deliberately conservative and incomplete. The entire suspicious record is
@@ -143,16 +143,44 @@ def _flat_frontmatter(lines):
     return fields
 
 
+def _metadata_fence(line: str) -> bool:
+    # Permit trailing horizontal padding but not leading indentation:
+    # an indented line can be Markdown code, not frontmatter.
+    return line.rstrip(" \t") == "---"
+
+
+def _started_metadata(lines) -> bool:
+    """Identify a known metadata key in an initial column-zero key prefix.
+
+    A blank first line or ordinary prose before any such key makes the
+    opening rule ambiguous. Once a known key starts the block, an absent closing
+    fence is an error even if later lines contain prose/unsupported YAML.
+    """
+    if not lines or not lines[0].strip():
+        return False
+    for line in lines:
+        if not line.strip():
+            # Blank separators within a key prefix are permitted by the
+            # flat metadata parser, unlike a blank immediately after ---.
+            continue
+        match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_-]*):(?:[ \t].*|$)", line)
+        if not match:
+            return False
+        if match.group(1) in _FRONTMATTER_KEYS:
+            return True
+    return False
+
+
 def _split_import_markdown(text: str):
     """Return recognized metadata, exact normalized body, and ambiguity flag."""
     lines = text.split("\n")
-    if lines[0] != "---":
+    if not _metadata_fence(lines[0]):
         return {}, text, False
-    end = next((i for i in range(1, len(lines)) if lines[i] == "---"), None)
+    end = next((i for i in range(1, len(lines)) if _metadata_fence(lines[i])), None)
     if end is None:
         # Refuse a clearly started metadata block with no terminator; a
         # normal horizontal rule alone is still ordinary Markdown.
-        if _flat_frontmatter(lines[1:]) is not None:
+        if _started_metadata(lines[1:]):
             raise ImportRejected("unclosed Markdown frontmatter; curate it manually first")
         return {}, text, True
     metadata = _flat_frontmatter(lines[1:end])
@@ -280,11 +308,19 @@ def _snapshot(root):
         for path in iter_note_paths(str(root)):
             if len(docs) >= MAX_CORPUS_NOTES:
                 raise ImportRejected("corpus exceeds import review limits")
-            doc = read_note(path, root, preserve_body=True)
+            # Read metadata/graph identity and raw Markdown from the SAME
+            # verified bytes. Ordinary corpus parsing may interpret rules
+            # as frontmatter; use the import splitter for BOTH sides of
+            # the duplicate comparison without changing graph semantics.
+            doc = read_note(path, root, include_raw_text=True)
             total += doc["fingerprint"][4]
             if total > MAX_CORPUS_BYTES:
                 raise ImportRejected("corpus exceeds import review limits")
-            docs.append(doc)
+            # The importer needs only identity/hash/comparison. Do not keep
+            # duplicate parsed bodies, raw text or unrelated metadata.
+            docs.append({"key": doc["key"], "name": doc["name"],
+                         "content_sha256": doc["content_sha256"],
+                         "import_comparison": _existing_comparison(doc["raw_text"])})
         if _root_state(root) != root_before or entries != _root_entries(root):
             raise ImportRejected("corpus changed during import preview")
     except (OSError, UnicodeError, ValueError) as exc:
@@ -302,6 +338,24 @@ def _original_body(body):
     if envelope.startswith("Imported memory reference. ") and TEXT_MARKER in envelope:
         return _dedup_body(envelope.split(TEXT_MARKER, 1)[1])
     return _dedup_body(body)
+
+
+def _existing_comparison(raw: str):
+    # read_source uses UTF-8-sig; mirror its optional initial BOM removal
+    # for comparison only. The ordinary corpus metadata/identity/hash
+    # still reflect the exact existing note as before.
+    text = _normalize_newlines(raw)
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    try:
+        _, body, _ = _split_import_markdown(text)
+    except ImportRejected:
+        # An existing legacy malformed note is not rewritten or treated as
+        # valid metadata. Keep its entire text for comparison instead of
+        # blocking unrelated imports. The same malformed new source is
+        # rejected explicitly by markdown_plan.
+        body = text
+    return _original_body(body)
 
 
 def _source_prefix(path):
@@ -373,7 +427,7 @@ def markdown_plan(source, cfg: Config, provider="generic"):
             plan["status"] = "skipped_rules_path_conflict"
         elif not comparison:
             plan["status"] = "skipped_empty"
-        elif any(comparison == _original_body(d["body"]) for d in docs):
+        elif any(comparison == d["import_comparison"] for d in docs):
             plan["status"] = "skipped_exact_duplicate"
         elif (slug.casefold() in ids or (slug + ".md").casefold() in entries or
                 any(x.startswith(prefix.casefold()) for x in ids) or

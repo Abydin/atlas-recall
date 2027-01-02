@@ -509,3 +509,157 @@ def test_fractional_iso_date_provenance_retains_original_bytes(migration_env, ca
 ])
 def test_invalid_fractional_dates_remain_omitted(invalid):
     assert migration._date_fields({"created_at": invalid}) == []
+
+
+@pytest.mark.parametrize("raw", [
+    "---\n\nExisting horizontal-rule memory.\n\n---\n\nA second paragraph.\n",
+    "---\t \nA horizontal rule padded with tabs.\n---  \nA second paragraph.\n",
+    "---\nname: project\nA real prose line in the ambiguous block.\n---\nBody.\n",
+    "\ufeff---\r\n\r\nBOM and CRLF memory.\r\n\r\n---\r\nBody.\r\n",
+])
+def test_existing_raw_horizontal_markdown_deduplicates_without_write(migration_env, capsys, monkeypatch, raw):
+    _, root, source = migration_env
+    existing = root / "existing.md"
+    existing.write_bytes(raw.encode("utf-8"))
+    original = existing.read_bytes()
+    source.write_bytes(original)
+    before = load_corpus(str(root))
+    sha, out = preview(source, capsys)
+    assert "skipped_exact_duplicate" in out
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("duplicate must not prompt"))
+    assert main(["import-apply", str(source), "--plan-sha256", sha]) == 0
+    assert list(root.iterdir()) == [existing]
+    assert existing.read_bytes() == original and source.read_bytes() == original
+    assert load_corpus(str(root)) == before
+
+
+def test_dedup_compares_full_ambiguous_block_not_only_trailing_paragraph(migration_env, capsys):
+    _, root, source = migration_env
+    (root / "existing.md").write_text("---\nFirst old paragraph.\n---\nSame trailing text.\n", encoding="utf-8")
+    source.write_text("---\nFirst new paragraph.\n---\nSame trailing text.\n", encoding="utf-8")
+    _, out = preview(source, capsys)
+    assert "review_required" in out
+
+
+def test_imported_ambiguous_envelope_repeats_dedup_even_under_different_basename(migration_env, capsys, monkeypatch):
+    _, root, source = migration_env
+    raw = "---\n\nMemory inside ordinary rules.\n---\n\n    More context.  \n"
+    source.write_text(raw, encoding="utf-8")
+    sha, _ = preview(source, capsys)
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    assert main(["import-apply", str(source), "--plan-sha256", sha]) == 0
+    [note] = list(root.iterdir())
+    assert _imported_body(note) == raw
+    other = source.with_name("other-export.md")
+    other.write_text(raw, encoding="utf-8")
+    capsys.readouterr()
+    sha, out = preview(other, capsys)
+    assert "skipped_exact_duplicate" in out
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("duplicate must not prompt"))
+    assert main(["import-apply", str(other), "--plan-sha256", sha]) == 0
+    assert list(root.iterdir()) == [note]
+
+
+@pytest.mark.parametrize("opening,closing", [("---  ", "---\t"), ("---\t ", "---  "), ("---", "--- "), ("--- ", "---")])
+def test_padded_frontmatter_metadata_extracted_and_body_preserved(migration_env, capsys, monkeypatch, opening, closing):
+    _, root, source = migration_env
+    timestamp = "2026-01-02T12:34:56.1234Z"
+    raw = f"{opening}\nname: project\ncreated_at: {timestamp}\npriority: hard-rule\n{closing}\n\n    code line  \n"
+    source.write_bytes(raw.encode("utf-8"))
+    sha, out = preview(source, capsys)
+    assert "Leading Markdown fence retained" not in out
+    assert "priority: hard-rule" not in out
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    assert main(["import-apply", str(source), "--plan-sha256", sha]) == 0
+    [note] = list(root.iterdir())
+    assert _imported_body(note) == "\n    code line  \n"
+    assert f"created_at: {timestamp}" in note.read_bytes().decode("utf-8").split(migration.TEXT_MARKER,1)[0].splitlines()
+    assert load_corpus(str(root))[0]["priority"] == "normal"
+    assert source.read_bytes() == raw.encode("utf-8")
+
+
+@pytest.mark.parametrize("raw", [
+    "---\nname: project\nUnclosed metadata with prose.\n",
+    "---\t \npriority: hard-rule\nUnclosed padded metadata.\n",
+    "---\ncustom: value\n\nname: project\nProse without a closing fence.\n",
+    "---\nmetadata:\n  name: project\nNo closing fence.\n",
+    "---\nname: project\n    ---\nAn indented rule is not a closing fence.\n",
+])
+def test_known_unclosed_metadata_prefix_rejected_without_write(migration_env, capsys, monkeypatch, raw):
+    _, root, source = migration_env
+    source.write_bytes(raw.encode("utf-8"))
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("malformed source must not prompt"))
+    assert main(["import-preview", str(source)]) == 2
+    out = capsys.readouterr()
+    assert "unclosed Markdown frontmatter" in out.err and "Plan SHA-256:" not in out.out
+    assert main(["import-apply", str(source), "--plan-sha256", "0"*64]) == 2
+    assert not list(root.iterdir())
+    assert source.read_bytes() == raw.encode("utf-8")
+
+
+@pytest.mark.parametrize("raw", [
+    "---  \nOrdinary horizontal rule followed by prose.\n",
+    "---\n\nname: this line is ordinary prose after the rule\n",
+    "    ---\n    name: indented code\n    ---\n",
+    "---\t \nOrdinary horizontal-rule prose.\n--- \t\nLast paragraph.\n",
+])
+def test_lone_or_ambiguous_rules_and_indented_fences_retained(migration_env, capsys, monkeypatch, raw):
+    _, root, source = migration_env
+    source.write_bytes(raw.encode("utf-8"))
+    sha, _ = preview(source, capsys)
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    assert main(["import-apply", str(source), "--plan-sha256", sha]) == 0
+    [note] = list(root.iterdir())
+    assert _imported_body(note) == raw
+    assert source.read_bytes() == raw.encode("utf-8")
+
+
+def test_existing_legacy_unclosed_note_does_not_block_unrelated_import(migration_env, capsys):
+    _, root, source = migration_env
+    bad = root / "legacy.md"
+    raw = "---\nname: project\nUnclosed metadata with historic prose.\n"
+    bad.write_text(raw, encoding="utf-8")
+    source.write_text("An unrelated useful note.", encoding="utf-8")
+    _, out = preview(source, capsys)
+    assert "review_required" in out
+    assert bad.read_text(encoding="utf-8") == raw
+    assert list(root.iterdir()) == [bad]
+
+
+def test_opt_in_raw_corpus_read_keeps_identity_and_default_parsing(migration_env):
+    from atlas_recall.corpus import read_note
+    _, root, _ = migration_env
+    note = root / "ordinary.md"
+    raw = "---\t\nname: Original-Name\nA prose line in the permissive header.\n--- \n    Body code.  \n"
+    note.write_bytes(raw.encode("utf-8"))
+    default = read_note(note, root)
+    optin = read_note(note, root, include_raw_text=True)
+    assert "raw_text" not in default
+    assert optin.pop("raw_text") == raw
+    assert default == optin
+    assert default["name"] == "Original-Name" and default["body"] == "Body code."
+    assert default["content_sha256"] == hashlib.sha256(note.read_bytes()).hexdigest()
+
+
+def test_raw_comparison_keeps_permissive_graph_identity_collision(migration_env, capsys):
+    cfg, root, source = migration_env
+    plan, _, _ = migration.markdown_plan(source, cfg)
+    candidate = plan["operations"][0]["name"]
+    nested = root / "nested"
+    nested.mkdir()
+    original = nested / "other.md"
+    raw = f"---\nname: {candidate.upper()}\nHistorical prose in ambiguous block.\n---\nUnrelated body.\n"
+    original.write_text(raw, encoding="utf-8")
+    _, out = preview(source, capsys)
+    assert "skipped_name_or_source_conflict" in out
+    assert original.read_text(encoding="utf-8") == raw
+
+
+def test_padded_existing_frontmatter_and_unpadded_source_dedup(migration_env, capsys):
+    _, root, source = migration_env
+    existing = root / "existing.md"
+    existing.write_text("---  \nname: ordinary\n---\t\n\n    Indented project context.  \n", encoding="utf-8")
+    source.write_text("---\nname: different\n---\n\n    Indented project context.  \n", encoding="utf-8")
+    _, out = preview(source, capsys)
+    assert "skipped_exact_duplicate" in out
+    assert list(root.iterdir()) == [existing]

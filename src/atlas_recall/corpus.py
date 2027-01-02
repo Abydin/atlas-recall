@@ -236,8 +236,8 @@ def read_frontmatter(text: str):
     return meta, "\n".join(lines[end + 1:])
 
 
-def read_note(path: Path, root: Path, *, preserve_body: bool = False) -> Dict:
-    """Read a note; import review can opt into its untrimmed parsed body."""
+def read_note(path: Path, root: Path, *, include_raw_text: bool = False) -> Dict:
+    """Read a note; import review can opt into the same verified raw text."""
     path, root = Path(path), Path(root)
     raw, fingerprint, digest = read_note_text(path, root)
     meta, body = read_frontmatter(raw)
@@ -251,14 +251,17 @@ def read_note(path: Path, root: Path, *, preserve_body: bool = False) -> Dict:
     if priority not in PRIORITY_LEVELS:
         priority = "normal"
     superseded_by = meta.get("superseded-by", "")
-    return {
+    result = {
         "key": path.relative_to(root).with_suffix("").as_posix(),
         "name": name, "description": description, "priority": priority,
         "superseded_by": superseded_by if isinstance(superseded_by, str) else "",
         "path": str(path), "mtime": fingerprint[2] / 1_000_000_000,
-        "body": body if preserve_body else body.strip(), "tokens_text": f"{name} {description} {body}",
+        "body": body.strip(), "tokens_text": f"{name} {description} {body}",
         "fingerprint": fingerprint, "content_sha256": digest, "metadata": meta,
     }
+    if include_raw_text:
+        result["raw_text"] = raw
+    return result
 
 
 def load_corpus(notes_dir: str) -> List[Dict]:

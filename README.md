@@ -499,19 +499,26 @@ SHA-256, plus valid ISO `date`, `created_at` and `updated_at` frontmatter
 when present in a Markdown file, retaining the original fractional
 timestamp spelling. Only a clearly delimited, unambiguous flat scalar
 frontmatter block is treated as metadata (including at least one known
-metadata key). Other fields in that recognized block, including names,
+metadata key). Opening and closing fences must be column-zero `---`;
+trailing spaces/tabs are accepted but indentation is not. Other fields
+in that recognized block, including names,
 priority, supersession and arbitrary keys, are discarded. An ambiguous
 leading horizontal-rule block, prose, comments, repeated keys or
-unsupported complex YAML is retained as historical text; a clearly
-started metadata block with no closing fence is rejected. Nothing in a
-retained block gains authority as metadata.
+unsupported complex YAML is retained as historical text. An initial
+metadata-key prefix containing a known field but lacking a closing
+fence is rejected, even when subsequent lines contain prose. A lone
+horizontal rule or a rule followed by ordinary/blank-separated prose
+remains historical text. Nothing in a retained block gains authority as
+metadata.
 
 Plain text is kept as historical text; it never interprets
 frontmatter-like lines as metadata. The approved body retains indentation
 and significant Markdown spaces; only line endings are normalized to LF
 and the note ends in one LF. Dedup compares normalized bodies, ignoring
 only blank boundary lines (not indentation or hard-break spaces).
-A name collision or a changed previously imported source
+Existing note comparisons use the same conservative import splitter on
+the verified raw text, without changing ordinary corpus graph identity
+or parsing. A name collision or a changed previously imported source
 basename is withheld as a conflict. Similar or contradictory statements
 from different files are **not** semantically reconciled. Curate those
 manually, and use `recall distill` / `recall distill-apply` for an
