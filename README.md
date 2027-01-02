@@ -190,8 +190,8 @@ flowchart LR
   gate --> rank["Priority tiebreak"]
   rank --> out["Bounded current note pointers"]
   out --> cli["CLI / MCP / prompt hook"]
-  notes -- explicit index --> graph["SQLite FTS5 + wikilink graph"]
-  graph --> search["find / node / map / trace / verify"]
+  notes -->|explicit index| knowledgeIndex["SQLite FTS5 + wikilink graph"]
+  knowledgeIndex --> search["find / node / map / trace / verify"]
 ```
 
 The default retriever uses Unicode-aware tokenization (NFKC normalization
