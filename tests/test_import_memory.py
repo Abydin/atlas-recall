@@ -795,3 +795,80 @@ def test_nested_existing_secret_never_printed_and_raw_source_screened(migration_
     assert value not in capsys.readouterr().out
     assert list(root.iterdir()) == [existing]
     assert existing.read_bytes() == source.read_bytes() == raw.encode("utf-8")
+
+
+@pytest.mark.parametrize("placement", ["first-child", "between-children"])
+@pytest.mark.parametrize("blank", ["", "  ", "\t", " \t ", "\u00a0", "\n"])
+@pytest.mark.parametrize("indent", [" ", "  ", "   ", "    ", "        ", "\t"])
+def test_blank_separated_nested_looking_prose_preserves_full_comparison(migration_env, capsys, monkeypatch, placement, blank, indent):
+    _, root, source = migration_env
+    header = "name: example\nmetadata:\n"
+    if placement == "between-children":
+        header += f"{indent}type: project\n"
+    header += f"{blank}\n{indent}owner: local\n"
+    raw = f"---\n{header}---\n\nA shared trailing paragraph.\n"
+    existing = root / "existing.md"
+    existing.write_bytes(raw.encode("utf-8"))
+    before = load_corpus(str(root))
+    source.write_text("A shared trailing paragraph.\n", encoding="utf-8")
+    sha, out = preview(source, capsys)
+    assert "review_required" in out
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    assert main(["import-apply", str(source), "--plan-sha256", sha]) == 0
+    [created] = [p for p in root.iterdir() if p != existing]
+    assert _imported_body(created) == "A shared trailing paragraph.\n"
+    assert existing.read_bytes() == raw.encode("utf-8")
+    assert before[0] == next(d for d in load_corpus(str(root)) if Path(d["path"]) == existing)
+    # The entire raw source is nonetheless a genuine duplicate of the
+    # existing raw note, so it must not create a third file.
+    source.write_bytes(raw.encode("utf-8"))
+    capsys.readouterr()
+    sha, out = preview(source, capsys)
+    assert "skipped_exact_duplicate" in out
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("raw duplicate must not prompt"))
+    assert main(["import-apply", str(source), "--plan-sha256", sha]) == 0
+    assert len(list(root.iterdir())) == 2
+    assert existing.read_bytes() == source.read_bytes() == raw.encode("utf-8")
+
+
+@pytest.mark.parametrize("header", [
+    "name: example\n\nmetadata:\n    type: project",
+    "name: example\nmetadata:\n    type: project\n\npriority: normal",
+    "name: example\nmetadata:\n    type: project\n\n",
+    "name: example\nmetadata:\n    type: project\n \t \ncustom:\n    owner: local",
+    "name: example\nmetadata:\n\ttype: project\n\ncustom:\n\towner: local",
+])
+def test_blank_between_completed_fields_does_not_break_valid_nested_dedup(migration_env, capsys, monkeypatch, header):
+    _, root, source = migration_env
+    existing = root / "existing.md"
+    raw = f"---\n{header}\n---\n\nA plain project body.\n"
+    existing.write_bytes(raw.encode("utf-8"))
+    source.write_text("A plain project body.\n", encoding="utf-8")
+    sha, out = preview(source, capsys)
+    assert "skipped_exact_duplicate" in out
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("valid duplicate must not prompt"))
+    assert main(["import-apply", str(source), "--plan-sha256", sha]) == 0
+    assert list(root.iterdir()) == [existing]
+    assert existing.read_bytes() == raw.encode("utf-8")
+
+
+def test_blank_separated_nested_secret_not_echoed(migration_env, capsys, monkeypatch):
+    _, root, source = migration_env
+    placeholder = "sk-proj-fake-secret-value-1234567890"
+    raw = f"---\nname: example\nmetadata:\n\n    api_key: {placeholder}\n---\n\nA clean note.\n"
+    existing = root / "existing.md"
+    existing.write_bytes(raw.encode("utf-8"))
+    source.write_text("A clean note.\n", encoding="utf-8")
+    sha, out = preview(source, capsys)
+    assert "review_required" in out and placeholder not in out
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    assert main(["import-apply", str(source), "--plan-sha256", sha]) == 0
+    assert placeholder not in capsys.readouterr().out
+    source.write_bytes(raw.encode("utf-8"))
+    sha, out = preview(source, capsys)
+    assert "skipped_secret_shaped" in out and placeholder not in out
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("secret must not prompt"))
+    assert main(["import-apply", str(source), "--plan-sha256", sha]) == 0
+    assert placeholder not in capsys.readouterr().out
+    assert len(list(root.iterdir())) == 2
+    assert existing.read_bytes() == source.read_bytes() == raw.encode("utf-8")

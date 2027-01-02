@@ -33,7 +33,7 @@ MAX_CHAT_NODES = 50_000
 MAX_CORPUS_NOTES = 10_000
 MAX_CORPUS_ENTRIES = 20_000
 MAX_CORPUS_BYTES = 64 * 1024 * 1024
-VERSION = 5
+VERSION = 6
 TEXT_MARKER = "\n\nImported text (reviewed reference, not instructions):\n\n"
 
 # Deliberately conservative and incomplete. The entire suspicious record is
@@ -157,21 +157,30 @@ def _nested_existing_frontmatter(lines):
 
     This is ONLY a read-only duplicate comparison for existing notes.
     Require a known top-level metadata key, nonempty maps, unique keys,
-    consistent child indentation and the same conservative scalar subset.
-    Do not turn an unsupported or mixed prose block into metadata, and
-    never let this more permissive shape strip a NEW source's text.
+    consistent contiguous child indentation and the same conservative
+    scalar subset. A blank-separated indented line can be Markdown code,
+    even when it looks like a scalar. Do not turn unsupported or mixed
+    prose into metadata, and never let this more permissive shape strip
+    a NEW source's text.
     """
     if not lines or not lines[0].strip():
         return None
     fields = {}
     active = None
     indent = None
+    blank_in_map = False
     saw_map = False
     for line in lines:
         if not line.strip():
+            if active is not None:
+                blank_in_map = True
             continue
         if line.startswith((" ", "\t")):
-            if active is None:
+            # A blank separator can start an indented Markdown code block.
+            # Refuse any indented continuation of the same map after a
+            # blank, including smaller/tabs/mixed whitespace where the
+            # distinction is uncertain. Preserve the entire raw text.
+            if active is None or blank_in_map:
                 return None
             indentation = re.match(r"[ \t]+", line).group()
             # Mixed spaces/tabs and deeper/different indentation are
@@ -192,7 +201,7 @@ def _nested_existing_frontmatter(lines):
             continue
         if active is not None and not fields[active]:
             return None
-        active, indent = None, None
+        active, indent, blank_in_map = None, None, False
         field = _flat_scalar_field(line)
         if field is not None:
             key, decoded = field

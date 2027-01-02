@@ -520,9 +520,13 @@ Existing note comparisons use the conservative import splitter on
 the verified raw text, without changing ordinary corpus graph identity
 or parsing. For existing notes only, a clearly formed one-level
 scalar metadata map adds a second comparison against its parsed body;
-an identical full raw copy is still a duplicate. New source notes keep
-unsupported/nested frontmatter as historical text, and ambiguous existing
-blocks retain their full text for comparison. A name collision or a changed previously imported source
+an identical full raw copy is still a duplicate. Map children must be
+contiguous; an indented scalar after a blank separator within the same
+map may be Markdown code and is compared only as full raw text. Blank
+separators between complete column-zero fields/maps do not bridge child
+indentation. New source notes keep unsupported/nested frontmatter as
+historical text, and ambiguous existing blocks retain their full text
+for comparison. A name collision or a changed previously imported source
 basename is withheld as a conflict. Similar or contradictory statements
 from different files are **not** semantically reconciled. Curate those
 manually, and use `recall distill` / `recall distill-apply` for an
