@@ -1,0 +1,101 @@
+name: Publish verified release to PyPI
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published GitHub release tag (vMAJOR.MINOR.PATCH)
+        required: true
+        type: string
+      commit:
+        description: Reviewed release commit (full SHA)
+        required: true
+        type: string
+      wheel_sha256:
+        description: Independently verified wheel SHA-256
+        required: true
+        type: string
+      sdist_sha256:
+        description: Independently verified source distribution SHA-256
+        required: true
+        type: string
+      dry_run:
+        description: Validate only; leave enabled until reviewed
+        type: boolean
+        default: true
+permissions: {}
+concurrency:
+  group: pypi-release
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Run synthetic release verification tests
+        run: python3 .github/scripts/test_verify_release.py
+      - name: Verify published release and exact artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_COMMIT: ${{ inputs.commit }}
+          WHEEL_SHA256: ${{ inputs.wheel_sha256 }}
+          SDIST_SHA256: ${{ inputs.sdist_sha256 }}
+        run: python3 .github/scripts/verify_release.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: upload
+        with:
+          name: verified-release
+          path: validated-dist/*
+          if-no-files-found: error
+          retention-days: 1
+  publish:
+    if: github.ref == 'refs/heads/master' && !inputs.dry_run
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.verify.outputs.artifact_id }}
+          merge-multiple: true
+          path: dist/
+      - name: Recheck verified downloads
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          WHEEL_SHA256: ${{ inputs.wheel_sha256 }}
+          SDIST_SHA256: ${{ inputs.sdist_sha256 }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, pathlib, re
+          tag = os.environ["RELEASE_TAG"]
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+              raise ValueError("invalid release tag")
+          version = tag[1:]
+          expected = {
+              f"atlas_recall-{version}-py3-none-any.whl": os.environ["WHEEL_SHA256"],
+              f"atlas_recall-{version}.tar.gz": os.environ["SDIST_SHA256"],
+          }
+          path = pathlib.Path("dist")
+          if {p.name for p in path.iterdir()} != set(expected):
+              raise ValueError("unexpected files in verified artifact")
+          for name, digest in expected.items():
+              file = path / name
+              if not file.is_file() or file.is_symlink() or not 0 < file.stat().st_size <= 20 * 1024 * 1024:
+                  raise ValueError("invalid downloaded file")
+              if hashlib.sha256(file.read_bytes()).hexdigest() != digest:
+                  raise ValueError("download digest mismatch")
+          PY
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: dist/
