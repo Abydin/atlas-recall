@@ -23,7 +23,7 @@ it does not prove the performance or security of this revision.
 
 > Release status: the published PyPI package is still **0.3.0**. This
 > development README describes the newer source candidate, including its
-> retrieval, cache, evaluation and curation safeguards. Those changes are
+> retrieval, cache, evaluation, curation and migration safeguards. Those changes are
 > not in the published 0.3.0 wheel yet. Use a reviewed source checkout to
 > try the candidate.
 
@@ -406,6 +406,163 @@ process with direct access to your filesystem. Review every diff yourself,
 keep backups of important notes, and do not give untrusted agents direct
 write access to the corpus.
 
+## Bring existing memories from another AI
+
+Atlas Recall can start with a memory collection you already own. It cannot
+read another provider's private memory store or automatically move every
+chat, and it does not require access to your provider account. Use an
+export you obtained yourself. Keep the original export outside the
+configured notes directory and make a backup of your existing notes.
+
+- **Claude:** export or copy the memory as Markdown or plain text
+  when your client supports that. Claude has an official
+  [memory import/export guide](https://support.claude.com/en/articles/12123587-import-and-export-your-memory-from-claude).
+  Unpack any archive yourself into a private local directory; Recall
+  intentionally does not extract archives or scan entire directories.
+- **ChatGPT:** saved memories and conversation history are different.
+  Copy the saved facts you want to keep into Markdown. If you use the
+  [conversation export](https://help.openai.com/en/articles/9106926-transfer-exported-conversations-between-chatgpt-accounts),
+  review it first; a past question is not necessarily a memory.
+- **Gemini:** Google Takeout may provide historical conversations for
+  your account; formats and availability vary. Review them locally and
+  copy the useful facts into Markdown/plain text. No native Gemini JSON
+  parser is assumed.
+- **Codex:** copy useful facts from memory notes you own into a separate
+  Markdown or plain-text file. `AGENTS.md` and project rules are
+  instructions, not inherently memories; do not import those wholesale.
+- **Cursor:** [project rules](https://cursor.com/blog/agent-best-practices)
+  can contain useful contextual facts. Copy only the relevant facts from
+  your actual notes/rules into a new `.md` or `.txt` file for review;
+  this is not direct import of Cursor's private storage or rule format.
+- **GitHub Copilot:** its
+  [repository custom instructions](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/add-custom-instructions/add-repository-instructions)
+  can provide project context. Copy durable facts into separate notes,
+  not the instruction files wholesale. No Copilot export schema or
+  account access is assumed.
+- **Local assistants (Ollama-backed apps, Open WebUI, custom tools) and
+  other hosted assistants:** copy or export the memory notes you own
+  into Markdown or plain text. Some clients, e.g.
+  [Open WebUI](https://docs.openwebui.com/features/chat/chat-export-format/),
+  also export conversation JSON; curate useful facts locally before
+  importing, because raw logs are not saved memory. Atlas Recall is
+  provider-neutral; it does not need any provider API, account,
+  credential or direct access to private memory internals.
+
+Native history extraction currently supports only the documented ChatGPT
+conversation JSON structure below. All other sources (including Claude
+and Gemini) use the same generic local Markdown/text import path. A
+provider label records where you say a note came from; it does not verify
+that provider's account or export format. The installed-wheel smoke suite
+uses synthetic notes for all nine source labels. These test the shared
+local import contract, not the providers' proprietary APIs or export
+formats.
+
+### Preview and import a reviewed memory file
+
+Use a private terminal, not a shared log or an agent transcript. These
+commands are part of the development source, not the published 0.3.0
+package. After installing a reviewed development checkout, configure the
+destination once with `recall init /path/to/notes`, then:
+
+```sh
+recall import-preview /path/to/private-export/MEMORY.md --provider claude
+# Copy the full Plan SHA-256 displayed by the preview, then:
+recall import-apply /path/to/private-export/MEMORY.md --provider claude --plan-sha256 FULL_PLAN_SHA
+# Review the exact proposed destination, byte diff and digest; type y if correct.
+recall index
+```
+
+One explicit UTF-8 `.md` or `.txt` file (up to 128 KiB) per normal
+preview/apply invocation is supported. The optional provider label is one
+of `generic` (default), `claude`, `codex`, `cursor`, `copilot`,
+`chatgpt`, `gemini`, `local`, or `other`. Use the same label in preview and apply; account identifiers
+are not accepted. Split large exports into separately named, focused
+files first. A
+source file called `MEMORY.md` is accepted even though that special
+filename is excluded from ordinary indexing. Import generates a new,
+portable reference name rather than copying the original path.
+
+Preview writes nothing and displays a digest bound to the source bytes,
+file identity, current corpus, rules target, declared provider, destination
+and rendered note. Apply
+requires that exact digest, an interactive terminal, and a fresh human
+review of the entire ADD diff. A changed source or corpus before apply,
+or while reviewing, requires a new preview. The current configuration is
+also reread after approval. The write reuses the existing
+atomic no-clobber curation path; it never updates an existing note.
+There is no batch-approval or network/model call. An approved new note is
+a normal-priority historical reference, not a rule, and the configured
+hard-rules path cannot be populated by the importer.
+
+The importer keeps the declared source provider, source basename and
+SHA-256, plus valid ISO `date`, `created_at` and `updated_at` frontmatter
+when present in a Markdown file. Other Markdown frontmatter (including
+names, priority, supersession and arbitrary keys) is discarded. Plain
+text is kept as historical text; it never interprets frontmatter-like
+lines as metadata. Existing bodies are compared for exact normalized text
+duplicates; a name collision or a changed previously imported source
+basename is withheld as a conflict. Similar or contradictory statements
+from different files are **not** semantically reconciled. Curate those
+manually, and use `recall distill` / `recall distill-apply` for an
+intentional reviewed UPDATE. On large corpora the importer bounds its
+snapshot review to 10,000 eligible notes and 64 MiB of source bytes,
+with a 20,000 entry cap on the top-level directory.
+
+Secret-shaped patterns such as exposed credentials, API key assignments,
+bearer tokens and private key headers cause the entire candidate to be
+withheld without displaying the matched value. This is an incomplete
+heuristic, not a secret detector or privacy guarantee: remove sensitive
+material yourself before preview, review every proposed byte, and keep
+terminal output private. The source must be a regular single-link file,
+not a symlink, special file or an indexed note. Do not run imports while
+another process is changing the corpus: the review detects changes before
+publication, but is not a security boundary against a malicious process
+with direct filesystem access.
+
+### Review several memory files in one terminal session
+
+```sh
+recall import-batch /private/exports/preferences.txt /private/exports/project.md --provider local
+recall index
+```
+
+Supply up to 25 explicit `.md` or `.txt` files. Do not point at a directory:
+the importer never recursively scans for files. For each note in the
+given order, it builds a fresh digest against the current corpus and
+displays the full ADD review before asking separately for `y` or no. A
+decline skips that note; it does not approve the next. An error stops the
+batch and reports imported, skipped, error and unprocessed counts;
+earlier approved notes remain. Duplicate detection also sees the notes
+approved earlier in that batch. There is no all-yes switch or
+noninteractive mode. For distinct export files with the same basename
+(e.g. multiple providers' `MEMORY.md`), first give them distinct
+descriptive names; same-basename conflicts are deliberately withheld.
+For mixed providers, group files by provider label or leave it generic.
+
+### Review ChatGPT history without importing it
+
+```sh
+recall import-preview /path/to/private-export/conversations.json --format chatgpt
+```
+
+The supported conversation JSON is a list of conversation objects with
+`mapping` and `current_node`, and parent-linked active branch messages.
+Only plain-text user messages from the active branch are shown, with
+conversation/message positions and a UTC timestamp if valid. Assistant,
+system, developer, tool, attachment and inactive-branch content is not
+shown. Malformed/cyclic branches and duplicate JSON keys are rejected;
+secret-shaped or unsupported records are withheld. The file limit is
+16 MiB and 50,000 mapping nodes; review output is capped at 100 records,
+8 KiB per record and 64 KiB of text. Duplicate and omitted counts are
+reported. Export formats may vary; unsupported formats fail closed.
+
+This review does **not** generate an apply digest, write a file, or turn
+raw history into searchable memories. Select durable, accurate facts,
+preferences or project context yourself, write them into a separate
+Markdown file and use the Markdown preview/apply workflow above. No
+provider logins, export uploads to an external service or automated
+summary are needed. Re-index after approving any new notes.
+
 ## Evaluate on your actual memory use case
 
 `recall eval` measures the delivered note bundle from the same
@@ -543,6 +700,7 @@ injections. Re-measure with your own non-sensitive labels.
 | `knowledge.py`, `graph_storage.py`, `graph_output.py` | Explicit full-text and graph index; private storage validation and bounded graph output. |
 | `hook.py`, `server.py` | Prompt hook and local stdio MCP. |
 | `distill.py`, `apply.py` | Proposal-only curation and exact reviewed apply. |
+| `import_memory.py` | Provider-neutral local Markdown/text migration and review-only conversation extraction. |
 | `eval.py`, `eval_fixture.py` | Synthetic and custom-label retrieval quality/context measurement. |
 | `install.py`, `_mcp_entry.py` | Client installation and MCP entry point. |
 
