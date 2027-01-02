@@ -104,6 +104,158 @@ def _tool_payload(result: object) -> dict:
     return payload
 
 
+def _review_terminal(executable: Path, args: list[str], root: Path,
+                     env: dict[str, str], answers: list[str]) -> str:
+    """Test the real TTY-only flow with synthetic choices (POSIX only).
+
+    No product approval bypass: feed each fixture answer only after
+    observing that note's actual review prompt in the terminal.
+    """
+    import pty
+    import select
+    import time
+
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.Popen([str(executable), *args], cwd=root, env=env,
+                                stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+    except BaseException:
+        os.close(master)
+        raise
+    finally:
+        os.close(slave)
+    output = bytearray()
+    sent = 0
+    deadline = time.monotonic() + 20
+    prompt = b"Import this exact reviewed reference? [y/N]"
+    try:
+        while time.monotonic() < deadline:
+            if select.select([master], [], [], 0.25)[0]:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    # PTYs can report EIO at normal child exit on Linux.
+                    break
+                if not chunk:
+                    break
+                output.extend(chunk)
+                count = output.count(prompt)
+                _require(count <= len(answers), "unexpected extra review prompt")
+                while sent < count:
+                    os.write(master, answers[sent].encode("ascii") + b"\n")
+                    sent += 1
+            if proc.poll() is not None and not select.select([master], [], [], 0)[0]:
+                break
+        _require(proc.wait(timeout=5) == 0,
+                 "interactive fixture command failed: " + output.decode("utf-8", errors="replace")[-1200:])
+        _require(sent == len(answers), "review prompt count mismatch")
+    finally:
+        os.close(master)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    return output.decode("utf-8", errors="strict")
+
+
+def _exercise_imports(recall: Path, root: Path, env: dict[str, str]) -> None:
+    # These are deliberately curated, synthetic local notes, not attempts
+    # to emulate native provider export schemas or access a real account.
+    fixtures = [
+        ("claude", ".txt", "calibration", "The calibration project prefers metric dimensions."),
+        ("gemini", ".md", "hydrology", "The hydrology dashboard tracks river measurements."),
+        ("codex", ".md", "telemetry", "The telemetry library uses structured local event logs."),
+        ("cursor", ".md", "orchard", "The orchard project's inventory is stored in SQLite."),
+        ("copilot", ".md", "quartz", "The quartz catalogue uses immutable item identifiers."),
+        ("chatgpt", ".txt", "embroidery", "The embroidery collection uses numbered thread colours."),
+        ("local", ".txt", "volcanic", "The volcanic mapping project stores raster observations."),
+        ("generic", ".md", "anemometer", "The anemometer records outdoor wind speed."),
+        ("other", ".txt", "lunar", "The lunar archive groups observations by night."),
+    ]
+    import hashlib
+    import re
+
+    notes = root / "notes"
+    notes.mkdir()
+    _run(recall, ["init", str(notes)], root, env)
+    source_hashes = {}
+    imported = []
+    for provider, extension, query, body in fixtures:
+        source = root / ("curated-" + provider + extension)
+        source.write_text(body + "\n", encoding="utf-8")
+        source_hashes[source] = hashlib.sha256(source.read_bytes()).hexdigest()
+        preview = _run(recall, ["import-preview", str(source), "--provider", provider],
+                       root, env).stdout
+        _require("review_required" in preview and f"Declared source provider: {provider}" in preview,
+                 f"provider preview failed: {provider}")
+        match = re.search(r"^Plan SHA-256: ([0-9a-f]{64})$", preview, re.MULTILINE)
+        name = re.search(r"^\+name: (reference-import-[a-z0-9-]+)$", preview, re.MULTILINE)
+        _require(match is not None and name is not None, f"missing plan identity: {provider}")
+        _require(len(list(notes.iterdir())) == len(imported), "preview wrote a note")
+        args = ["import-apply", str(source), "--provider", provider, "--plan-sha256", match.group(1)]
+        denied = _run(recall, args, root, env, data="y\n", check=False)
+        _require(denied.returncode == 2 and "interactive" in denied.stderr,
+                 "piped affirmation unexpectedly permitted")
+        if os.name == "posix":
+            result = _review_terminal(recall, args, root, env, ["y"])
+            _require("Imported: 1" in result, f"provider import failed: {provider}")
+            imported.append((provider, name.group(1), source, query))
+            _require(len(list(notes.iterdir())) == len(imported), "unexpected import note count")
+    # Real ChatGPT-shaped history extraction is separate and review-only.
+    history = root / "conversations.json"
+    history.write_text(json.dumps([{"current_node": "a", "mapping": {
+        "u": {"parent": None, "message": {"author": {"role": "user"},
+               "content": {"content_type": "text", "parts": ["Synthetic review-only history."]}}},
+        "a": {"parent": "u", "message": {"author": {"role": "assistant"},
+               "content": {"content_type": "text", "parts": ["Do not show assistant text."]}}},
+    }}]), encoding="utf-8")
+    source_hashes[history] = hashlib.sha256(history.read_bytes()).hexdigest()
+    review = _run(recall, ["import-preview", str(history), "--format", "chatgpt"], root, env).stdout
+    _require("Synthetic review-only history." in review and "Do not show assistant text." not in review
+             and "Plan SHA-256:" not in review, "history preview incorrectly produced an import")
+    if os.name == "posix":
+        # Multiple explicit notes, duplicate detection after earlier writes,
+        # then distinct human responses to two fresh proposals.
+        duplicate = root / "same-calibration.txt"
+        duplicate.write_text(fixtures[0][3], encoding="utf-8")
+        declined = root / "declined.txt"
+        declined.write_text("This obsolete preference was not approved.", encoding="utf-8")
+        accepted = root / "accepted.txt"
+        accepted.write_text("The observatory tracks telescope alignment.", encoding="utf-8")
+        for source in (duplicate, declined, accepted):
+            source_hashes[source] = hashlib.sha256(source.read_bytes()).hexdigest()
+        batch = _review_terminal(recall, ["import-batch", str(duplicate), str(declined), str(accepted),
+                                         "--provider", "local"], root, env, ["n", "y"])
+        _require("skipped_exact_duplicate" in batch and
+                 "imported=1; skipped=2; errors=0; unprocessed=0" in batch,
+                 "batch did not respect individual decisions and duplicate detection")
+        _require(len(list(notes.iterdir())) == len(fixtures) + 1, "unexpected batch note count")
+        _run(recall, ["index"], root, env)
+        for provider, name, source, query in imported:
+            result = json.loads(_run(recall, ["find", query, "--json"], root, env).stdout)
+            _require(_contains(result, name), f"retrieval missed imported {provider} source")
+            repeat = _run(recall, ["import-preview", str(source), "--provider", provider],
+                          root, env).stdout
+            _require("skipped_exact_duplicate" in repeat, f"repeat import not deduplicated: {provider}")
+        print("PASS installed CLI: nine provider-label imports, individual batch decisions, index/retrieval, repeat dedup and review-only ChatGPT history")
+    else:
+        # Python stdlib has no portable Windows PTY/ConPTY controller.
+        # Windows still executes the actual preview and stdin rejection;
+        # the unit suite covers approval/write behavior with test doubles.
+        print("PASS installed CLI: nine provider-label previews, piped apply rejection and review-only ChatGPT history (interactive PTY smoke POSIX only)")
+    _require(all(hashlib.sha256(source.read_bytes()).hexdigest() == digest
+                 for source, digest in source_hashes.items()), "source export changed during import smoke")
+
+
+def _installed_import_only() -> None:
+    import atlas_recall
+    _require(Path(atlas_recall.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()),
+             "atlas_recall was not imported from the smoke virtualenv")
+    recall, _ = _executables()
+    with tempfile.TemporaryDirectory(prefix="recall-wheel-import-") as temp:
+        root = Path(temp).resolve()
+        _exercise_imports(recall, root, _env(root))
+
+
 async def _exercise_mcp(mcp_exe: Path, root: Path, env: dict[str, str]) -> None:
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
@@ -163,6 +315,7 @@ def _installed() -> None:
             _require(result.returncode != 0 and "requires the `mcp` extra" in result.stderr,
                      "Python 3.9 MCP entry point did not report unsupported optional dependency")
             print("PASS Python 3.9 base-only MCP entry-point diagnostic")
+    _installed_import_only()
 
 
 def _install_and_run(wheel: Path, wheelhouse: Path | None = None) -> None:
@@ -187,7 +340,11 @@ def main() -> None:
     parser.add_argument("wheel", nargs="?", type=Path, help="wheel file or dist directory")
     parser.add_argument("--wheelhouse", type=Path, help="offline directory of dependency wheels")
     parser.add_argument("--installed", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--installed-import-only", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.installed_import_only:
+        _installed_import_only()
+        return
     if args.installed:
         _installed()
         return

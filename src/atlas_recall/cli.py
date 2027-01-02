@@ -510,6 +510,46 @@ def cmd_distill_apply(args) -> int:
     return 1 if summary["errors"] else 0
 
 
+def _provider_label(value):
+    from .import_memory import PROVIDERS
+
+    if value not in PROVIDERS:
+        # argparse choices otherwise echo arbitrary user input, which could
+        # be a mistakenly pasted token/account identifier.
+        raise argparse.ArgumentTypeError("unknown source provider label")
+    return value
+
+
+def cmd_import_preview(args) -> int:
+    from .import_memory import chat_preview, print_preview
+
+    if args.format == "chatgpt":
+        if args.provider not in ("generic", "chatgpt"):
+            print("The ChatGPT conversation format cannot be labeled another provider.", file=sys.stderr)
+            return 2
+        return chat_preview(args.source)
+    return print_preview(args.source, load_config(), args.provider)
+
+
+def cmd_import_apply(args) -> int:
+    from .import_memory import apply_preview
+
+    if not sys.stdin.isatty():
+        print("import-apply requires an interactive human review.", file=sys.stderr)
+        return 2
+    return apply_preview(args.source, load_config(), args.plan_sha256,
+                         args.provider, config_loader=load_config)
+
+
+def cmd_import_batch(args) -> int:
+    from .import_memory import apply_batch
+
+    if not sys.stdin.isatty():
+        print("import-batch requires interactive review of each note.", file=sys.stderr)
+        return 2
+    return apply_batch(args.sources, load_config(), args.provider, config_loader=load_config)
+
+
 def cmd_warm(args) -> int:
     from .warmer import warm
     return warm()
@@ -637,6 +677,24 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("distill-apply", help="apply proposed ops, asking before every write")
     sp.add_argument("ops_file", nargs="?", help="JSON file of ops; defaults to stdin")
     sp.set_defaults(func=cmd_distill_apply)
+
+    sp = sub.add_parser("import-preview", help="review a local Markdown/text memory or conversations JSON (writes nothing)")
+    sp.add_argument("source", help="explicit local .md, .txt or conversations.json file")
+    sp.add_argument("--format", choices=("notes", "markdown", "chatgpt"), default="notes",
+                    help="notes (Markdown/plain text), markdown (alias), or ChatGPT conversation review only")
+    sp.add_argument("--provider", type=_provider_label, metavar="PROVIDER", default="generic", help="declared source label: generic, claude, codex, cursor, copilot, chatgpt, gemini, local, other")
+    sp.set_defaults(func=cmd_import_preview)
+
+    sp = sub.add_parser("import-apply", help="apply an exact reviewed Markdown/text import as a new reference")
+    sp.add_argument("source", help="same local .md or .txt file as in preview")
+    sp.add_argument("--plan-sha256", required=True, help="full plan digest reported by import-preview")
+    sp.add_argument("--provider", type=_provider_label, metavar="PROVIDER", default="generic", help="same provider label as preview")
+    sp.set_defaults(func=cmd_import_apply)
+
+    sp = sub.add_parser("import-batch", help="review and import explicit Markdown/text files one at a time")
+    sp.add_argument("sources", nargs="+", help="up to 25 explicit .md or .txt paths")
+    sp.add_argument("--provider", type=_provider_label, metavar="PROVIDER", default="generic", help="declared source label for these files")
+    sp.set_defaults(func=cmd_import_batch)
 
     sp = sub.add_parser("warm", help="(macOS) force-materialize an evicted iCloud notes directory")
     sp.set_defaults(func=cmd_warm)
