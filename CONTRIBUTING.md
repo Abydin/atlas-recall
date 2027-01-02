@@ -123,3 +123,21 @@ observed behavior. For retrieval quality, include a fabricated or redacted
 note and its labeled query. For a performance report, include corpus size,
 cache state, and measured output bytes/latency. Do not post actual private
 notes, keys, full configs or credentials.
+
+### Publishing a reviewed release to PyPI
+
+The manually dispatched `publish.yml` workflow publishes only a reviewed,
+already-published GitHub release from the `master` branch. Configure the PyPI
+project's Trusted Publisher with owner `Abydin`, repository `atlas-recall`,
+workflow `publish.yml`, and environment `pypi`. Restrict that GitHub environment
+to the protected master branch and trusted maintainers; never add an API token
+or enable publishing from pull requests. Keep workflow changes review-gated.
+
+After release CI and independent artifact review, obtain the full release
+commit SHA and the SHA-256 digests of the exact GitHub wheel and source
+archive. Dispatch the workflow on master with those four inputs, initially
+with **dry_run** enabled. After successful validation, dispatch again with
+the same reviewed values and dry_run disabled. The publishing job alone has
+OIDC permission; it does not check out the repository or run package code.
+Verify the PyPI release filenames and hashes match the reviewed GitHub assets.
+Do not overwrite an existing PyPI file or use an unreviewed release.
